@@ -255,7 +255,7 @@ extension UsageScanner {
                 count += 1
                 lastWork.grokFiles += 1
                 let previous = cursor
-                try ingestGrok(usageURL: url, cursor: &cursor, poll: poll, historical: historical)
+                try autoreleasepool { try ingestGrok(usageURL: url, cursor: &cursor, poll: poll, historical: historical) }
                 guard cursor != previous else { continue }
                 markMetadataDirty()
                 if historical {

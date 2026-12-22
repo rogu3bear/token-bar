@@ -116,11 +116,14 @@ extension UsageScanner {
             }
             for start in stride(from: 0, to: previousPending.count, by: 512) {
                 let ids = Array(previousPending[start..<min(start + 512, previousPending.count)])
-                accept(try reader.page(ids: ids), checked: ids)
+                try autoreleasepool { accept(try reader.page(ids: ids), checked: ids) }
             }
             while true {
-                let page = try reader.page(after: cursor)
-                accept(page)
+                let page = try autoreleasepool {
+                    let page = try reader.page(after: cursor)
+                    accept(page)
+                    return page
+                }
                 guard loadError == nil else { openCodeReader = nil; return admitted }
                 if var next = page.watermark { next.inode = inode; cursor = next }
                 if page.rows < 512 { break }

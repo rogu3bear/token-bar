@@ -165,7 +165,7 @@ extension UsageScanner {
             guard length >= 0, let line else { break }
             lastWork.claudeBytes += length
             guard line[length - 1] == 10 else { break }
-            consume(Data(bytes: line, count: length - 1))
+            autoreleasepool { consume(Data(bytes: line, count: length - 1)) }
             offset = UInt64(ftello(file))
         }
         if ferror(file) != 0 { throw POSIXError(.EIO) }
@@ -336,16 +336,22 @@ extension UsageScanner {
         // validated batch ends in that same session. Counters must still prove
         // the exact boundary; matching metadata alone never clears a gap.
         let replaySession: String? = !continuous ? records.reversed().lazy.compactMap { record -> String? in
-            guard record.range(of: Data("session_meta".utf8)) != nil,
-                  let root = try? JSONSerialization.jsonObject(with: record) as? [String: Any],
-                  root["type"] as? String == "session_meta",
-                  let payload = root["payload"] as? [String: Any] else { return nil }
-            return payload["id"] as? String
+            autoreleasepool {
+                guard record.range(of: Data("session_meta".utf8)) != nil,
+                      let root = try? JSONSerialization.jsonObject(with: record) as? [String: Any],
+                      root["type"] as? String == "session_meta",
+                      let payload = root["payload"] as? [String: Any] else { return nil }
+                return payload["id"] as? String
+            }
         }.first : nil
         for record in records {
             let previousSession = next.sourceSession
-            consume(record, session: session, cursor: &next, account: account, poll: poll,
-                    historical: historical, continuous: accountContinuous, replaySession: replaySession)
+            // The scan queue drains its pool only when the whole scan returns.
+            // Release each record's Foundation objects before reading the next.
+            autoreleasepool {
+                consume(record, session: session, cursor: &next, account: account, poll: poll,
+                        historical: historical, continuous: accountContinuous, replaySession: replaySession)
+            }
             if previousSession != nil && previousSession != next.sourceSession { accountContinuous = false }
             if let loadError { throw RequestArchive.failure(loadError) }
         }
