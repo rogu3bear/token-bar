@@ -1128,3 +1128,60 @@ do {
     check((try? JSONDecoder().decode(AdmittedUsageCoverage.self, from: overlapping)) == nil, "Corrupt overlapping saved coverage cannot authenticate an interval")
 }
 print("PASS: common admitted coverage, scope-independent novelty, unknown prefix, overlap, rejected admission, epochs, restart and corruption")
+
+// A whole scan runs inside one dispatch work item, so its autorelease pool
+// drains only when the last file is done. Records must be released as they are
+// read, or a first import holds every parsed record in memory at once.
+func memoryFootprint() -> Double {
+    var info = task_vm_info_data_t()
+    var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
+    let status = withUnsafeMutablePointer(to: &info) {
+        $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+            task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+        }
+    }
+    precondition(status == KERN_SUCCESS, "Memory footprint is readable")
+    return Double(info.phys_footprint) / 1_048_576
+}
+do {
+    let base = root.appendingPathComponent("bounded-memory")
+    let codexHome = base.appendingPathComponent("codex"), claudeHome = base.appendingPathComponent("claude")
+    let sessions = codexHome.appendingPathComponent("sessions"), projects = claudeHome.appendingPathComponent("projects/synthetic")
+    try FileManager.default.createDirectory(at: sessions, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: projects, withIntermediateDirectories: true)
+    let files = 50, records = 160 // Codex reports progress every 25 files.
+    for file in 0..<files {
+        let session = UUID().uuidString.lowercased()
+        var codexLog = "{\"timestamp\":\"2026-09-10T12:00:00.000Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"\(session)\",\"cwd\":\"/tmp/project\"}}\n"
+        var claudeLog = ""
+        for record in 1...records {
+            let stamp = String(format: "2026-09-10T12:%02d:%02d.%03dZ", record / 60 % 60, record % 60, file)
+            codexLog += "{\"timestamp\":\"\(stamp)\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":\(record * 100),\"cached_input_tokens\":\(record * 50),\"output_tokens\":\(record * 10)},\"last_token_usage\":{\"input_tokens\":100,\"cached_input_tokens\":50,\"output_tokens\":10}},\"rate_limits\":{\"plan_type\":\"pro\",\"limit_id\":\"codex\",\"primary\":{\"used_percent\":12.0,\"window_minutes\":300,\"resets_at\":1790000000},\"secondary\":{\"used_percent\":30.0,\"window_minutes\":10080,\"resets_at\":1790000000}}}}\n"
+            claudeLog += "{\"type\":\"assistant\",\"sessionId\":\"\(session)\",\"cwd\":\"/tmp/project\",\"timestamp\":\"\(stamp)\",\"message\":{\"id\":\"msg_\(file)_\(record)\",\"model\":\"claude-opus-5\",\"usage\":{\"input_tokens\":2,\"cache_read_input_tokens\":100,\"cache_creation_input_tokens\":50,\"output_tokens\":10}}}\n"
+        }
+        try Data(codexLog.utf8).write(to: sessions.appendingPathComponent("rollout-\(session).jsonl"))
+        try Data(claudeLog.utf8).write(to: projects.appendingPathComponent("\(session).jsonl"))
+    }
+    var codexSizes: [Double] = [], claudeSizes: [Double] = []
+    let result = autoreleasepool { () -> Snapshot in
+        let scanner = UsageScanner(home: codexHome, stateURL: base.appendingPathComponent("state.json"), claudeHome: claudeHome)
+        scanner.readAccount = false
+        scanner.ledger.started = Date()
+        return scanner.scan(historical: true,
+                            toolProgress: { tool, done, _ in if tool == "Claude", done > 0 { claudeSizes.append(memoryFootprint()) } },
+                            progress: { done, _ in if done > 0 { codexSizes.append(memoryFootprint()) } })
+    }
+    check(result.error == nil, "Bounded-memory fixture reads cleanly: \(result.error ?? "")")
+    let output: Int = result.entries.reduce(0) { $0 + $1.tokens.output }
+    let expected: Int = files * records * 20
+    check(output == expected, "Every synthetic record is admitted once, got \(output) of \(expected)")
+    // The first report follows warm formatters, caches and SQLite; later files must not add up.
+    // Admitted usage legitimately keeps a few hundred bytes to 2 KB per record.
+    let growth = [("Codex", codexSizes), ("Claude Code", claudeSizes)].map { tool, sizes -> (String, Double) in
+        check(sizes.count >= 2, "\(tool) reports progress while it reads")
+        return (tool, sizes.last! - sizes.first!)
+    }
+    print("  growth after the first progress report: " + growth.map { String(format: "%@ %.1f MB", $0.0, $0.1) }.joined(separator: ", "))
+    for (tool, grown) in growth { check(grown < 24, "\(tool) scan memory must not grow with every record read, grew \(grown) MB") }
+}
+print("PASS: a scan releases each record before reading the next")

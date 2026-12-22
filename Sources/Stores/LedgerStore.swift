@@ -303,10 +303,12 @@ final class LedgerStore {
         try statement("INSERT OR REPLACE INTO ledger_entries(position,payload) VALUES (?,?)") { query in
             for (position, entry) in ledger.entries.enumerated()
                 where position >= saved.entries.count || saved.entries[position] != entry {
-                sqlite3_reset(query)
-                try checked(sqlite3_bind_int64(query, 1, Int64(position)))
-                try bind(encoder.encode(entry), to: query, at: 2)
-                try stepDone(query)
+                try autoreleasepool {
+                    sqlite3_reset(query)
+                    try checked(sqlite3_bind_int64(query, 1, Int64(position)))
+                    try bind(encoder.encode(entry), to: query, at: 2)
+                    try stepDone(query)
+                }
             }
         }
         if ledger.entries.count < saved.entries.count {
@@ -363,7 +365,7 @@ final class LedgerStore {
     private func rows(_ query: OpaquePointer, _ body: () throws -> Void) throws {
         while true {
             switch sqlite3_step(query) {
-            case SQLITE_ROW: try body()
+            case SQLITE_ROW: try autoreleasepool(invoking: body) // A large ledger decodes hundreds of thousands of rows.
             case SQLITE_DONE: return
             default: throw failure("Could not read saved usage rows")
             }
@@ -442,10 +444,12 @@ extension LedgerStore {
         try statement("INSERT OR REPLACE INTO ledger_metadata(section,key,payload) VALUES (?,?,?)") { query in
             try bind(section, to: query, at: 1)
             for (key, value) in next where previous[key] != value {
-                sqlite3_reset(query)
-                try bind(key, to: query, at: 2)
-                try bind(encoder.encode(value), to: query, at: 3)
-                try stepDone(query)
+                try autoreleasepool {
+                    sqlite3_reset(query)
+                    try bind(key, to: query, at: 2)
+                    try bind(encoder.encode(value), to: query, at: 3)
+                    try stepDone(query)
+                }
             }
         }
         try statement("DELETE FROM ledger_metadata WHERE section=? AND key=?") { query in

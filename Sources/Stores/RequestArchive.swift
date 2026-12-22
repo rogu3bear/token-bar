@@ -120,10 +120,12 @@ final class RequestArchive {
         if let group { bind(group, to: statement, at: 3) }
         var status = sqlite3_step(statement)
         while status == SQLITE_ROW {
-            guard let bytes = sqlite3_column_blob(statement, 0) else { throw Self.failure("A retained request record is unreadable") }
-            let data = Data(bytes: bytes, count: Int(sqlite3_column_bytes(statement, 0)))
-            decodedRowCount += 1
-            try visit(decoder.decode(Entry.self, from: data))
+            try autoreleasepool {
+                guard let bytes = sqlite3_column_blob(statement, 0) else { throw Self.failure("A retained request record is unreadable") }
+                let data = Data(bytes: bytes, count: Int(sqlite3_column_bytes(statement, 0)))
+                decodedRowCount += 1
+                try visit(decoder.decode(Entry.self, from: data))
+            }
             status = sqlite3_step(statement)
         }
         guard status == SQLITE_DONE else { throw Self.failure("Request detail reading was interrupted") }
