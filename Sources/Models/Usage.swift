@@ -237,6 +237,9 @@ final class UsageScanner {
     var savedGeneration: UInt64 = 0
     var persistenceCount = 0
     var archiveAckPending = false
+    /// Off by default: retention only reports until its owner turns it on.
+    var appliesRetention = false
+    var lastRetention: Date?
     /// Optional fault injection at durable storage boundaries; unset in production.
     var checkpointWillRun: ((CheckpointPhase) throws -> Void)?
     /// File-race/read-failure seam; production leaves this unset.

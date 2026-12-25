@@ -1,3 +1,4 @@
+import SQLite3
 import Foundation
 import SwiftUI
 
@@ -249,3 +250,226 @@ check(UsageTimeline.dailyOnlyCaption("$1.23", additionalTokens: false)
       == "$1.23 has daily totals only; minute timing is unavailable.",
       "Cost names extra dollars whose minute timing is unavailable")
 print("PASS: History and Cost share one daily-only unavailable-timing caption")
+
+// Retention: older rows are packed without loss, and nothing the app shows moves.
+do {
+    let files = FileManager.default
+    let home = files.temporaryDirectory.appendingPathComponent("token-bar-retention-" + UUID().uuidString)
+    try files.createDirectory(at: home, withIntermediateDirectories: true)
+    defer { try? files.removeItem(at: home) }
+    let state = home.appendingPathComponent("ledger.json")
+    // Whole seconds and shared timestamps exercise the (date, id) tie order.
+    let now = Calendar.current.startOfDay(for: Date()).addingTimeInterval(15 * 3600)
+    let accounts = [nil, Account(id: "synthetic-a", label: "Synthetic A"), Account(id: "synthetic-b", label: "Synthetic B")]
+    func sample(_ index: Int, daysAgo: Double) -> Entry {
+        let input = 1_000 + index * 37 % 90_000
+        var value = Entry(date: now.addingTimeInterval(-daysAgo * 86400 + Double(index % 7 / 3)), session: "task-\(index % 11)",
+            model: ["gpt-6-astra", "gpt-5.6-sol", "claude-sonnet-5-5"][index % 3],
+            tokens: Tokens(["input_tokens": input, "cached_input_tokens": input / 2, "output_tokens": 100 + index % 900, "reasoning_output_tokens": index % 90, "cache_write_input_tokens": index % 50]),
+            account: accounts[index % 3])
+        value.recordID = EventIdentity.hash("retention-\(index)"); value.turnID = "turn-\(index / 3)"
+        value.provider = index % 3 == 2 ? "anthropic" : "openai"; value.harness = ["Codex CLI", "Claude Code", "Grok"][index % 3]
+        value.projectPath = "/synthetic/project-\(index % 5)"; value.effort = ["low", "high"][index % 2]
+        value.requestInputTokens = input; value.contextBand = "short"; value.contextWindow = 272_000
+        value.tokenFields = UsageMetadata.fields; value.pricingDay = UsageMetadata.day(value.date); value.firstObserved = value.date
+        value.costMetadataVersion = 2
+        return value
+    }
+    func admit(_ scanner: UsageScanner, _ entry: Entry) {
+        check(scanner.identityKnown(entry.recordID!) == false, "Retention fixture identity is new")
+        scanner.persistAdmitted(entry, fingerprint: entry.recordID!, date: entry.date)
+    }
+    /// Everything the reports, charts, comparisons and exports read, as text.
+    func shown(_ scanner: UsageScanner) throws -> [String] {
+        let archive = try RequestArchive(url: scanner.requestArchiveURL, readOnly: true)
+        let entries = scanner.ledger.entries
+        var queries = [0, 1, 2, 3, 6].map { UsageQuery(period: $0) }
+        for (from, to) in [(80.0, 80.0), (61, 61), (90, 30), (36, 34)] {
+            queries.append(UsageQuery(period: 4, start: now.addingTimeInterval(-from * 86400), end: now.addingTimeInterval(-to * 86400)))
+        }
+        queries.append(UsageQuery(period: 1, model: "gpt-5.6-sol", account: "synthetic-b"))
+        var result: [String] = []
+        for query in queries {
+            let selected = entries.filter { query.includes($0, catalog: [:], now: now) }
+            for source in [selected, try TimelineDetail.expand(selected, archive: archive)] {
+                let report = UsageReport.build(entries: source, query: query, catalog: [:], now: now, prefiltered: true)
+                result.append(report.csv())
+                result.append(String(describing: [report.totals, report.eventCount, report.days, report.timeline, report.toolTimelines, report.models,
+                                                  report.accounts, report.tasks, report.projects, report.harnesses] as [Any]))
+                result.append(CostReport.build(source: source, query: query, catalog: [:], effort: "All levels", service: .standard, basis: .historical, now: now,
+                                               context: CostContextIndex(entries), prefiltered: true).csv(service: .standard))
+            }
+            let csv = home.appendingPathComponent("export.csv")
+            result.append(String(try RequestExport.write(archive: archive, destination: csv, query: query, catalog: [:], effort: "All levels", now: now)))
+            result.append(try String(contentsOf: csv, encoding: .utf8))
+        }
+        for group in Set(entries.map(CostRecovery.groupKey)).sorted() {
+            var ids: [String] = []
+            try archive.forEach(group: group) { ids.append($0.recordID ?? "") }
+            result.append(group + ids.joined(separator: ","))
+        }
+        result.append(String(try archive.count))
+        return result
+    }
+    func bytes(_ url: URL) -> Int { (try? files.attributesOfItem(atPath: url.path)[.size] as? Int) ?? 0 }
+
+    var scanner: UsageScanner! = UsageScanner(home: home, stateURL: state)
+    scanner.readAccount = false
+    scanner.ledger.started = now.addingTimeInterval(-60 * 86400) // Older rows are day totals, newer rows are requests.
+    let total = 6_000
+    for index in 0..<total { admit(scanner, sample(index, daysAgo: 90 - Double(index) * 90 / Double(total))) }
+    try scanner.saveIfNeeded(force: true)
+    let entries = scanner.ledger.entries, before = try shown(scanner)
+    let digest = try scanner.requestArchive!.contentDigest()
+    let original = try Data(contentsOf: scanner.requestArchiveURL)
+    check(before[3].count > 0 && entries.contains { $0.bucket == "day" } && entries.contains { $0.bucket == nil }, "Fixture covers day totals and single requests")
+
+    try scanner.maintainRetention(now: now, minimumRows: 1)
+    check(try! Data(contentsOf: scanner.requestArchiveURL) == original && !scanner.requestArchive!.hasPacks, "Retention changes nothing until it is turned on")
+    let report = LedgerRetention.report(stateURL: state, now: now)
+    check(report.contains("request_rows_to_pack=") && (try! Data(contentsOf: scanner.requestArchiveURL)) == original, "The report counts rows without changing them")
+
+    scanner.appliesRetention = true
+    try scanner.maintainRetention(now: now)
+    check(!scanner.requestArchive!.hasPacks, "A small store is not rewritten")
+    scanner.lastRetention = nil
+    try scanner.maintainRetention(now: now, minimumRows: 1)
+    check(scanner.requestArchive!.hasPacks && scanner.ledgerStore!.packablePages(before: LedgerRetention.cutoff(now: now)).isEmpty, "Older rows are packed")
+    check(try! scanner.requestArchive!.contentDigest() == digest && (try! shown(scanner)) == before, "Every total, history view, chart and export is identical after packing")
+    let packable = try scanner.requestArchive!.packable(before: LedgerRetention.cutoff(now: now))
+    check(packable.older == 0 && packable.loose < total / 2, "Only rows inside the window stay unpacked")
+    let packedBytes = bytes(scanner.requestArchiveURL)
+    check(packedBytes < original.count * 6 / 10, "Packing shrinks the archive")
+    print("retention fixture: \(original.count) -> \(packedBytes) bytes for \(total) requests, \(packable.loose) unpacked")
+
+    scanner = nil; scanner = UsageScanner(home: home, stateURL: state)
+    scanner.readAccount = false; scanner.appliesRetention = true
+    check(scanner.loadError == nil && scanner.ledger.entries == entries && (try! shown(scanner)) == before, "A restart reads packed history unchanged")
+    check(scanner.identityKnown(sample(0, daysAgo: 90).recordID!) == true, "Packed requests keep their identities")
+    let baseline = try scanner.requestArchive!.entry(id: sample(5, daysAgo: 0).recordID!)
+    check(baseline?.tokens == sample(5, daysAgo: 0).tokens, "A packed request is still found by identity")
+    var forged = sample(5, daysAgo: 0); forged.tokens.output += 1
+    try scanner.requestArchive!.record(forged)
+    check(try! scanner.requestArchive!.contentDigest() == digest, "A packed request stays immutable")
+
+    // A failed commit must not lose or duplicate a page it had restored.
+    let edited = scanner.ledger.entries.firstIndex { $0.bucket == nil }!
+    scanner.ledger.entries[edited].effort = "medium"; scanner.markDirty()
+    scanner.checkpointWillRun = { if $0 == .commit { throw RequestArchive.failure("Synthetic commit failure") } }
+    do { try scanner.saveIfNeeded(force: true); preconditionFailure("Expected a failed commit") } catch {}
+    check(try! LedgerStore.read(LedgerStore.url(for: state)).entries == entries, "A failed edit leaves packed history unchanged")
+    scanner.checkpointWillRun = nil
+    try scanner.saveIfNeeded(force: true)
+    check(try! LedgerStore.read(LedgerStore.url(for: state)).entries == scanner.ledger.entries, "An edited packed entry is saved with its page")
+    scanner.ledger.entries[edited].effort = entries[edited].effort; scanner.markDirty()
+    try scanner.saveIfNeeded(force: true)
+
+    // Delayed records land between packed dates; later passes add overlapping packs.
+    for index in total..<total + 40 { admit(scanner, sample(index, daysAgo: 45 + Double(index % 9))) }
+    try scanner.saveIfNeeded(force: true)
+    let delayed = try shown(scanner), delayedDigest = try scanner.requestArchive!.contentDigest()
+    // A pass waits for a quarter of the unpacked rows, so run this one directly.
+    try scanner.requestArchive!.pack(before: LedgerRetention.cutoff(now: now))
+    check(try! scanner.requestArchive!.packable(before: LedgerRetention.cutoff(now: now)).older == 0, "A later pass packs delayed records")
+    check(try! shown(scanner) == delayed && (try! scanner.requestArchive!.contentDigest()) == delayedDigest, "Overlapping packs keep the exact order and content")
+    check(!files.fileExists(atPath: RequestArchive.packingURL(for: scanner.requestArchiveURL).path), "No working copy remains")
+
+    // Recovery can still enrich a packed request, and only that request.
+    let target = sample(7, daysAgo: 0).recordID!
+    var fresh = try scanner.requestArchive!.entry(id: target)!
+    let group = CostRecovery.groupKey(fresh)
+    let source = try RequestArchive(url: home.appendingPathComponent("fresh.sqlite"))
+    try scanner.requestArchive!.forEach(group: group) { entry in
+        var entry = entry
+        if entry.recordID == target { entry.observedSpeed = "fast"; fresh = entry }
+        try source.record(entry, admitted: true)
+    }
+    let count = try scanner.requestArchive!.count
+    let excluded = try scanner.requestArchive!.importAccepted(from: source, groups: [group], accounts: fresh.account.map { [group: $0] } ?? [:])
+    let enriched = try scanner.requestArchive!.entry(id: target), enrichedCount = try scanner.requestArchive!.count
+    check(excluded == 0 && enriched == fresh && enrichedCount == count, "Cost recovery enriches a packed request in place")
+
+    // Months of use: unpacked rows stay within the window as time passes.
+    // Dates run up to today because admission refuses records from the future.
+    let monthsURL = home.appendingPathComponent("months.json")
+    scanner = UsageScanner(home: home, stateURL: monthsURL)
+    scanner.appliesRetention = true
+    scanner.ledger.started = now.addingTimeInterval(-200 * 86400)
+    var clock = now.addingTimeInterval(-150 * 86400), next = 0, loose: [Int] = []
+    for _ in 0..<5 {
+        clock = clock.addingTimeInterval(30 * 86400)
+        for index in next..<next + 2_000 {
+            var value = sample(index, daysAgo: 0); value.date = clock.addingTimeInterval(-Double(index - next) * 1296)
+            admit(scanner, value)
+        }
+        next += 2_000
+        try scanner.saveIfNeeded(force: true)
+        try scanner.maintainRetention(now: clock, minimumRows: 1)
+        loose.append(try scanner.requestArchive!.packable(before: LedgerRetention.cutoff(now: clock)).loose)
+    }
+    let retained = try scanner.requestArchive!.count
+    print("retention months: unpacked \(loose), retained \(retained) of \(next)")
+    // One 35-day window holds about 2,350 of these rows; a pass waits for a further quarter.
+    check(loose.allSatisfy { $0 <= 3_200 } && retained == next, "Months of use keep one window of unpacked rows and every request")
+    let final = scanner.ledger.entries
+    func pages(_ url: URL) -> (total: Int, free: Int) {
+        var handle: OpaquePointer?, query: OpaquePointer?, result: [Int] = []
+        check(sqlite3_open_v2(url.path, &handle, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, "Open the synthetic ledger to count its pages")
+        for name in ["page_count", "freelist_count"] {
+            check(sqlite3_prepare_v2(handle, "PRAGMA " + name, -1, &query, nil) == SQLITE_OK && sqlite3_step(query) == SQLITE_ROW, "Count synthetic ledger pages")
+            result.append(Int(sqlite3_column_int64(query, 0))); sqlite3_finalize(query)
+        }
+        sqlite3_close(handle)
+        return (result[0], result[1])
+    }
+    // One pass over mostly old history frees more than it keeps; that space returns to the disk.
+    let reclaimURL = home.appendingPathComponent("reclaim.json")
+    var reclaimed: UsageScanner! = UsageScanner(home: home, stateURL: reclaimURL)
+    reclaimed.appliesRetention = true
+    reclaimed.ledger.started = now.addingTimeInterval(-200 * 86400)
+    for index in 0..<4_096 {
+        var value = sample(index, daysAgo: 0); value.date = now.addingTimeInterval(-100 * 86400 - Double(index))
+        admit(reclaimed, value)
+    }
+    try reclaimed.saveIfNeeded(force: true)
+    let reclaimEntries = reclaimed.ledger.entries, reclaimFile = LedgerStore.url(for: reclaimURL)
+    try reclaimed.maintainRetention(now: now, minimumRows: 1)
+    let freed = pages(reclaimFile)
+    try reclaimed.ledgerStore!.reclaimSpace(minimumPages: 1)
+    let kept = pages(reclaimFile)
+    check(freed.free * 2 > freed.total && kept.free == 0 && kept.total <= freed.total - freed.free, "Freed ledger pages return to the disk")
+    reclaimed = nil; reclaimed = UsageScanner(home: home, stateURL: reclaimURL)
+    check(reclaimed.loadError == nil && reclaimed.ledger.entries == reclaimEntries, "A reclaimed ledger reloads exactly")
+    reclaimed = nil
+    scanner = nil; scanner = UsageScanner(home: home, stateURL: monthsURL)
+    check(scanner.loadError == nil && scanner.ledger.entries == final && final.count == next, "Packed months reload exactly")
+
+    // Damage is refused, never shown as shorter history.
+    scanner = nil
+    var handle: OpaquePointer?
+    check(sqlite3_open(LedgerStore.url(for: state).path, &handle) == SQLITE_OK &&
+          sqlite3_exec(handle, "DELETE FROM ledger_pages WHERE page=1", nil, nil, nil) == SQLITE_OK, "Damage one synthetic page")
+    sqlite3_close(handle)
+    check(UsageScanner(home: home, stateURL: state).loadError != nil, "A missing page blocks the ledger")
+}
+do {
+    let files = FileManager.default
+    let home = files.temporaryDirectory.appendingPathComponent("token-bar-rollbacks-" + UUID().uuidString)
+    try files.createDirectory(at: home, withIntermediateDirectories: true)
+    defer { try? files.removeItem(at: home) }
+    func write(_ name: String, age: Double) throws {
+        let url = home.appendingPathComponent(name)
+        try Data("synthetic".utf8).write(to: url)
+        try files.setAttributes([.modificationDate: Date().addingTimeInterval(-age)], ofItemAtPath: url.path)
+    }
+    let copies = (0..<5).map { "ledger-before-cost-" + UUID().uuidString + ($0 % 2 == 0 ? ".json" : ".sqlite") }
+    for (index, name) in copies.enumerated() { try write(name, age: Double(index) * 100) }
+    let others = ["ledger-before-cost-notes.json", "ledger-before-cost-" + UUID().uuidString + ".txt", "ledger.before-sqlite.json", "ledger.sqlite"]
+    for name in others { try write(name, age: 9_000) }
+    let state = home.appendingPathComponent("ledger.json")
+    let text = LedgerRetention.report(stateURL: state)
+    check(text.components(separatedBy: "\nremove ").count == 4 && (try! files.contentsOfDirectory(atPath: home.path)).count == 9, "The report names surplus copies and removes none")
+    LedgerRetention.removeSurplusRollbacks(beside: state)
+    check(Set(try! files.contentsOfDirectory(atPath: home.path)) == Set(copies.prefix(2) + others), "Only the oldest rollback copies are removed")
+}
+print("PASS: retention packs older rows without changing totals, history, charts or exports, and caps rollback copies")

@@ -419,6 +419,22 @@ replaying every transcript.
   Large imports, entry reordering during compaction or cost recovery, and large
   per-provider diagnostic values can touch many pages in one transaction. Cost
   recovery takes a full SQLite rollback snapshot before changing saved history.
+- `LedgerRetention` owns what stays on disk. It is report-only until the
+  `ledgerRetention.apply` preference is set; `--ledger-retention-report [ledger.json]`
+  prints what a pass would do and changes nothing. A pass runs at most daily on
+  the scanner queue, after a history read. The window is 35 days: the longest
+  rolling report is 30, plus margin for calendar boundaries and delayed records.
+  Older ledger entries and admitted request rows move into compressed packs of
+  512 that keep the original bytes, IDs, group keys and dates. Loading, group
+  reads, date order, identity lookup, exports and recovery read packs as the
+  same rows, so the window changes no total or view. Editing a packed row first
+  restores its pack. The archive is rewritten beside itself, compared with the
+  original by a digest of every row, then replaced atomically; it waits until
+  old rows are a quarter of the unpacked ones (and at least 20,000), which bounds
+  rewrite cost. Event identities are never removed: they prevent double counting.
+  Each older request therefore still costs a small packed remainder.
+  The first pass raises the ledger format to version 2, which older builds refuse
+  to open. Returning to one needs a restore set copied before that pass.
 - SQLite uses WAL with full synchronization. A process crash before commit can
   leave pending archive rows and uncommitted usage to replay from readable logs.
   A crash after commit can leave only acknowledgement pending. This does not

@@ -169,10 +169,13 @@ extension UsageScanner {
         var summary = (partialRecovery ? "Claude/Grok recovery only; other source failures leave those groups unchanged. " : "") + (excludedSessions.isEmpty ? "" : "Preserved \(excludedSessions.count) conflicting source sessions without enrichment. ") + "Reconciled details for \(recovered.groups) day/task/model groups. \(missing) older records remain unchanged; missing details stay Unknown."
         next.costRecoverySummary = summary
         // The rollback snapshot includes the committed identity table as well as usage.
+        let original = ledger.entries
+        var rollback: URL?
         func preserveRollback() throws {
             guard let ledgerStore else { throw RequestArchive.failure("The usage database is unavailable") }
             let backup = stateURL.deletingLastPathComponent().appendingPathComponent("ledger-before-cost-" + UUID().uuidString + ".sqlite")
             try ledgerStore.backup(to: backup)
+            rollback = backup
         }
         let contentChanged = next.entries != ledger.entries || next.cursors != ledger.cursors ||
             next.historyCursors != ledger.historyCursors || next.claudeCounters != ledger.claudeCounters ||
@@ -201,6 +204,11 @@ extension UsageScanner {
         rebuildHistoricalIndex()
         markDirty()
         try saveIfNeeded(force: true)
+        if appliesRetention {
+            // A copy whose recovery cannot be verified stays, under the shared cap.
+            if let rollback, recoveryIsVerified(original: original) { try? FileManager.default.removeItem(at: rollback) }
+            LedgerRetention.removeSurplusRollbacks(beside: stateURL)
+        }
         return summary
     }
 }

@@ -11,6 +11,8 @@ final class LedgerStore {
     private let decoder = JSONDecoder()
     private var saved = Ledger()
     private var generation: Int64 = 0
+    /// Aligned pages of `PackedRows.size` positions held in `ledger_pages`.
+    private var packed = Set<Int>()
     private static let migrationMarker = Data("{\"tokenBarUsageStore\":1}\n".utf8)
     private static let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
@@ -251,10 +253,8 @@ final class LedgerStore {
 
     private func load() throws -> Ledger {
         try transaction("BEGIN") {
-            try statement("PRAGMA user_version") {
-                guard sqlite3_step($0) == SQLITE_ROW else { throw failure("Could not read the usage database version") }
-                guard sqlite3_column_int($0, 0) == 1 else { throw failure("Unsupported saved usage database format") }
-            }
+            let version = try formatVersion()
+            guard [1, Self.packedFormat].contains(version) else { throw failure("Unsupported saved usage database format") }
             var ledger = Ledger()
             var count: Int64 = 0
             try statement("SELECT generation,entry_count,payload FROM ledger_header WHERE id=1") { query in
@@ -268,15 +268,32 @@ final class LedgerStore {
                 }
             }
             for map in Self.maps { try map.load(self, &ledger) }
+            packed = []
+            var pages: [Int64] = []
+            if version == Self.packedFormat {
+                try statement("SELECT page FROM ledger_pages ORDER BY page DESC") { query in
+                    try rows(query) { pages.append(sqlite3_column_int64(query, 0)) }
+                }
+            }
+            func appendPages() throws {
+                while let page = pages.last, page == ledger.entries.count / PackedRows.size, ledger.entries.count % PackedRows.size == 0 {
+                    try autoreleasepool {
+                        for payload in try payloads(inPage: Int(page)) { ledger.entries.append(try decoder.decode(Entry.self, from: payload)) }
+                    }
+                    packed.insert(Int(page)); pages.removeLast()
+                }
+            }
             try statement("SELECT position,payload FROM ledger_entries ORDER BY position") { query in
                 try rows(query) {
+                    try appendPages()
                     guard sqlite3_column_int64(query, 0) == ledger.entries.count else {
                         throw failure("Saved usage entry order is incomplete")
                     }
                     ledger.entries.append(try decoder.decode(Entry.self, from: data(query, at: 1)))
                 }
             }
-            guard count == ledger.entries.count else { throw failure("Saved usage entries are incomplete") }
+            try appendPages()
+            guard pages.isEmpty, count == ledger.entries.count else { throw failure("Saved usage entries are incomplete") }
             try checked(sqlite3_prepare_v2(db, "SELECT 1 FROM event_ids WHERE id=?", -1, &lookup, nil))
             saved = ledger
             return ledger
@@ -284,10 +301,13 @@ final class LedgerStore {
     }
 
     func commit(_ ledger: Ledger, beforeCommit: () throws -> Void) throws {
-        try transaction {
-            try write(ledger)
-            try beforeCommit()
-        }
+        let pages = packed
+        do {
+            try transaction {
+                try write(ledger)
+                try beforeCommit()
+            }
+        } catch { packed = pages; throw error }
         saved = ledger
         saved.eventIDs = []
         generation += 1
@@ -304,6 +324,7 @@ final class LedgerStore {
             for (position, entry) in ledger.entries.enumerated()
                 where position >= saved.entries.count || saved.entries[position] != entry {
                 try autoreleasepool {
+                    try unpack(page: position / PackedRows.size)
                     sqlite3_reset(query)
                     try checked(sqlite3_bind_int64(query, 1, Int64(position)))
                     try bind(encoder.encode(entry), to: query, at: 2)
@@ -312,6 +333,7 @@ final class LedgerStore {
             }
         }
         if ledger.entries.count < saved.entries.count {
+            for page in packed where (page + 1) * PackedRows.size > ledger.entries.count { try unpack(page: page) }
             try statement("DELETE FROM ledger_entries WHERE position>=?") {
                 try checked(sqlite3_bind_int64($0, 1, Int64(ledger.entries.count)))
                 try stepDone($0)
@@ -473,5 +495,90 @@ extension LedgerStore {
             }
         }
         return values
+    }
+}
+
+/// Entries older than the retention window move from one row each into pages.
+/// Positions, payload bytes and the loaded history are unchanged, and editing
+/// a packed entry first restores its page.
+extension LedgerStore {
+    /// Builds that cannot read pages refuse this version instead of showing partial history.
+    private static let packedFormat: Int32 = 2
+
+    private func formatVersion() throws -> Int32 {
+        try statement("PRAGMA user_version") {
+            guard sqlite3_step($0) == SQLITE_ROW else { throw failure("Could not read the usage database version") }
+            return sqlite3_column_int($0, 0)
+        }
+    }
+    private func payloads(inPage page: Int) throws -> [Data] {
+        try statement("SELECT payload FROM ledger_pages WHERE page=?") { query in
+            try checked(sqlite3_bind_int64(query, 1, Int64(page)))
+            guard sqlite3_step(query) == SQLITE_ROW else { throw failure("A packed usage page is missing") }
+            return try PackedRows.decode(data(query, at: 0), fields: 1, count: PackedRows.size).map { $0[0] }
+        }
+    }
+    private func unpack(page: Int) throws {
+        guard packed.contains(page) else { return }
+        try statement("INSERT INTO ledger_entries(position,payload) VALUES (?,?)") { query in
+            for (offset, payload) in try payloads(inPage: page).enumerated() {
+                sqlite3_reset(query)
+                try checked(sqlite3_bind_int64(query, 1, Int64(page * PackedRows.size + offset)))
+                try bind(payload, to: query, at: 2)
+                try stepDone(query)
+            }
+        }
+        try execute("DELETE FROM ledger_pages WHERE page=\(page)")
+        packed.remove(page)
+    }
+    /// Whole pages of committed entries that all predate `cutoff`.
+    func packablePages(before cutoff: Date) -> [Int] {
+        (0..<saved.entries.count / PackedRows.size).filter { page in
+            !packed.contains(page) && saved.entries[page * PackedRows.size..<(page + 1) * PackedRows.size].allSatisfy { $0.date < cutoff }
+        }
+    }
+    /// Also fences the request archive: it may hold packs only after older
+    /// builds refuse this ledger.
+    func pack(pages: [Int]) throws {
+        let prior = packed
+        do {
+            try transaction {
+                try execute("CREATE TABLE IF NOT EXISTS ledger_pages (page INTEGER PRIMARY KEY, payload BLOB NOT NULL); PRAGMA user_version=\(Self.packedFormat)")
+                for page in pages where !packed.contains(page) {
+                    try autoreleasepool {
+                        let bounds = "position>=\(page * PackedRows.size) AND position<\((page + 1) * PackedRows.size)"
+                        var originals: [[Data]] = []
+                        try statement("SELECT payload FROM ledger_entries WHERE \(bounds) ORDER BY position") { query in
+                            try rows(query) { originals.append([try data(query, at: 0)]) }
+                        }
+                        guard originals.count == PackedRows.size else { throw failure("Saved usage entries are incomplete") }
+                        try statement("INSERT INTO ledger_pages VALUES (?,?)") { query in
+                            try checked(sqlite3_bind_int64(query, 1, Int64(page)))
+                            try bind(PackedRows.encode(originals), to: query, at: 2)
+                            try stepDone(query)
+                        }
+                        try execute("DELETE FROM ledger_entries WHERE \(bounds)")
+                        packed.insert(page)
+                    }
+                }
+                try execute("UPDATE ledger_header SET generation=generation+1 WHERE id=1 AND generation=\(generation)")
+                guard sqlite3_changes(db) == 1 else { throw failure("Saved usage changed in another scanner; reopen before saving") }
+            }
+        } catch { packed = prior; throw error }
+        generation += 1
+    }
+    /// Freed pages are reused by later commits. Return them to the disk only
+    /// when they outweigh the history itself.
+    func reclaimSpace(minimumPages: Int64 = 16_384) throws {
+        let (total, free) = try (pragma("page_count"), pragma("freelist_count"))
+        guard free >= minimumPages, free * 2 > total else { return }
+        sqlite3_reset(lookup)
+        try execute("VACUUM; PRAGMA wal_checkpoint(TRUNCATE)")
+    }
+    private func pragma(_ name: String) throws -> Int64 {
+        try statement("PRAGMA " + name) {
+            guard sqlite3_step($0) == SQLITE_ROW else { throw failure("Could not read the usage database size") }
+            return sqlite3_column_int64($0, 0)
+        }
     }
 }

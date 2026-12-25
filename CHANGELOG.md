@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Add ledger retention, report-only until `ledgerRetention.apply` is set. It packs saved requests older than 35 days without changing totals, history, charts or exports, removes a cost-recovery rollback copy once that recovery is verified, and keeps at most two others. `--ledger-retention-report` lists what a pass would do.
 - Release each log record, saved row and Grok or OpenCode batch as soon as it is read. A first import or ledger load no longer holds every parsed record in memory until the whole scan ends.
 - Commit changed usage rows, source positions and event identities together in SQLite. Ordinary usage commits are spaced 10 minutes apart and quit still flushes pending work. The report index saves at most every 5 minutes, and file-change scans coalesce for 2 seconds.
 - Use a zero-safe logarithmic scale for token and cost timelines, and show current Anthropic rates under Pricing basis. Add Haiku 5.5 and Claude 4.6/4.7 comparison rates, update Sonnet 5.5 cache reads, and retain dated historical tariffs.

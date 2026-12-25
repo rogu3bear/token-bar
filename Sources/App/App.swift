@@ -179,6 +179,7 @@ import ServiceManagement
         grokQuota = GrokQuotaMonitor(home: grokHome, enabled: previewRoot == nil)
         live = LiveMonitor(home: home, stateURL: support.appendingPathComponent("CodexTokenBar/live-accounts.json"))
         snapshot = scanner.currentSnapshot()
+        scanner.appliesRetention = previewRoot == nil && defaults.bool(forKey: LedgerRetention.applyKey)
         snapshot.updated = nil // Loading saved history is not a successful source scan.
         scanner.onSnapshot = { [weak self] result in
             DispatchQueue.main.async { self?.publish(result) }
@@ -329,6 +330,10 @@ import ServiceManagement
                     let pending = self.pendingPaths; self.pendingPaths = []
                     self.refresh(paths: pending)
                 }
+            }
+            if history {
+                do { try self.scanner.maintainRetention() }
+                catch { DispatchQueue.main.async { self.message = "Older usage could not be compacted: " + error.localizedDescription } }
             }
         }
     }
@@ -738,6 +743,13 @@ struct QuickLiveView: View {
             let model = UsageModel(previewRoot: root, defaults: defaults), snapshot = model.scanner.scan()
             let total = snapshot.entries.reduce(Tokens()) { $0 + $1.tokens }
             print("files=\(snapshot.files) events=\(snapshot.entries.reduce(0) { $0 + $1.eventCount }) input=\(total.input) cached=\(total.cached) output=\(total.output) total=\(total.total) quotas=\(snapshot.quotas.count) accountAvailable=\(snapshot.account != nil) error=\(snapshot.error ?? "none")")
+            return
+        }
+        if let index = CommandLine.arguments.firstIndex(of: "--ledger-retention-report") {
+            let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            let state = CommandLine.arguments.indices.contains(index + 1) ? URL(fileURLWithPath: CommandLine.arguments[index + 1])
+                : support.appendingPathComponent("CodexTokenBar/ledger.json")
+            print(LedgerRetention.report(stateURL: state))
             return
         }
         if CommandLine.arguments.contains("--find-duplicates") {
