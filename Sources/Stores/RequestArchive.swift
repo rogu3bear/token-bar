@@ -198,7 +198,15 @@ final class RequestArchive {
     }
     @discardableResult
     func importAccepted(from source: RequestArchive, groups: Set<String>, accounts: [String: Account],
-                        beforeChange: (() throws -> Void)? = nil) throws -> Int {
+                        budget: ScanBudget? = nil, beforeChange: (() throws -> Void)? = nil) throws -> Int {
+        try budget?.check()
+        // Keep one atomic import, including enrichment of packed rows, but
+        // recheck the process and disk during each potentially long pass.
+        var visited = 0
+        func visitRow() throws {
+            visited += 1
+            if visited % 1000 == 0 { try budget?.check() }
+        }
         var allowed = groups
         let existing = try prepare("SELECT id,group_key,payload FROM requests WHERE admitted=1")
         let lookup = try source.prepare("SELECT payload FROM requests WHERE id=? AND group_key=? AND admitted=1")
@@ -239,6 +247,7 @@ final class RequestArchive {
             return try canonical.encode(old) == canonical.encode(normalized)
         }
         func compareExisting(_ id: String, _ group: String, _ old: () throws -> Entry) throws {
+            try visitRow()
             guard allowed.contains(group) else { return }
             sqlite3_reset(lookup); source.bind(id, to: lookup, at: 1); source.bind(group, to: lookup, at: 2)
             let found = sqlite3_step(lookup)
@@ -249,8 +258,10 @@ final class RequestArchive {
         }
         var status = sqlite3_step(existing)
         while status == SQLITE_ROW {
-            try compareExisting(String(cString: sqlite3_column_text(existing, 0)), String(cString: sqlite3_column_text(existing, 1))) {
-                try entry(existing, column: 2)
+            try autoreleasepool {
+                try compareExisting(String(cString: sqlite3_column_text(existing, 0)), String(cString: sqlite3_column_text(existing, 1))) {
+                    try entry(existing, column: 2)
+                }
             }
             status = sqlite3_step(existing)
         }
@@ -262,17 +273,20 @@ final class RequestArchive {
         sqlite3_reset(lookup)
         // Also reject incoming IDs retained under another, possibly unaccepted group.
         try source.forEach { fresh in
+            try visitRow()
             let group = CostRecovery.groupKey(fresh)
             guard allowed.contains(group), let id = fresh.recordID, let old = try retained(id) else { return }
             if old.group != group { allowed.remove(group) }
             else if try !compatible(old.entry, fresh, group: group) { allowed.remove(group) }
         }
+        try budget?.check()
         try begin(); var completed = false
         defer { if !completed { rollback() } }
         let enrich = try prepare("UPDATE requests SET payload=? WHERE id=? AND admitted=1")
         defer { sqlite3_finalize(enrich) }
         var changed = false
         try source.forEach { value in
+            try visitRow()
             let key = CostRecovery.groupKey(value)
             guard allowed.contains(key) else { return }
             var recovered = value; recovered.account = accounts[key]
@@ -292,6 +306,7 @@ final class RequestArchive {
             bind(recovered.recordID!, to: enrich, at: 2)
             guard sqlite3_step(enrich) == SQLITE_DONE else { throw Self.failure("Recovered request metadata could not be saved") }
         }
+        try budget?.check()
         try commit(); completed = true
         return groups.count - allowed.count
     }

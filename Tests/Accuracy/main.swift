@@ -145,6 +145,20 @@ do {
     try store.importAccepted(from: recovered, groups: [CostRecovery.groupKey(importedEntry)], accounts: [:])
     // Existing identities conflict with this synthetic group's replacement, so it is excluded.
     value = try store.count; check(value == 10_005, "Excluded recovery groups do not alter the cached total")
+    let interrupted = try RequestArchive(url: root.appendingPathComponent("count-import-held.sqlite"))
+    var started = false
+    let limited = ScanBudget(available: { started ? ScanBudget.reserve : UInt64.max }, footprint: { 0 }, memoryLimit: 100)
+    do {
+        try interrupted.importAccepted(from: recovered, groups: [CostRecovery.groupKey(importedEntry)], accounts: [:], budget: limited) {
+            started = true
+        }
+        preconditionFailure("Cost recovery should pause before committing")
+    } catch { check(error.localizedDescription.contains("5 GB"), "Surface the cost recovery hold") }
+    value = try interrupted.count
+    check(started && value == 0, "Low space rolls back the active recovery transaction")
+    try interrupted.importAccepted(from: recovered, groups: [CostRecovery.groupKey(importedEntry)], accounts: [:])
+    value = try interrupted.count
+    check(value == 1, "Recovery retries without duplicating the interrupted row")
     let destination = try RequestArchive(url: root.appendingPathComponent("count-import-destination.sqlite"))
     value = try destination.count; check(value == 0, "An empty archive has a measured zero baseline")
     try destination.importAccepted(from: recovered, groups: [CostRecovery.groupKey(importedEntry)], accounts: [:])

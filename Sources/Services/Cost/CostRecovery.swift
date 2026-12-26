@@ -195,7 +195,7 @@ extension UsageScanner {
         var archiveChanged = false
         if let rebuiltArchive, let requestArchive {
             let accounts = Dictionary(next.entries.compactMap { e in e.account.map { (CostRecovery.groupKey(e), $0) } }, uniquingKeysWith: { a, _ in a })
-            let excluded = try requestArchive.importAccepted(from: rebuiltArchive, groups: recovered.acceptedKeys, accounts: accounts) {
+            let excluded = try requestArchive.importAccepted(from: rebuiltArchive, groups: recovered.acceptedKeys, accounts: accounts, budget: scanBudget) {
                 if !contentChanged { try preserveRollback() }
                 archiveChanged = true
             }
