@@ -1256,6 +1256,26 @@ do {
 }
 print("PASS: event timestamps share one ISO-8601 parse; missing stamps stay unavailable")
 
+// Continuity uses exact date comparisons, including values saved by earlier versions.
+do {
+    func checkStamp(_ stamp: String, fast: Bool) {
+        let expected = EventTime.parse(stamp)
+        let actual = scanner.codexDate(stamp)
+        assert((CodexEventTime.milliseconds(stamp) != nil) == fast, stamp)
+        assert(actual?.timeIntervalSinceReferenceDate.bitPattern == expected?.timeIntervalSinceReferenceDate.bitPattern, stamp)
+    }
+    for second in ["2020-01-01T00:00:00", "2037-12-31T23:59:59", "2024-02-29T23:59:59", "2026-09-07T12:00:00"] {
+        for ms in 0..<1000 { checkStamp(second + String(format: ".%03dZ", ms), fast: true) }
+    }
+    for stamp in ["2026-09-07T12:00:00Z", "2026-09-07T12:00:00.123456Z", "2026-09-07T12:00:00.123-06:00",
+                  "2026-02-29T12:00:00.123Z", "2024-04-31T12:00:00.123Z", "2026-00-00T24:00:00.000Z",
+                  "2026-01-01T12:60:00.000Z", "2026-01-01T23:59:60.000Z", "2026-01-01T00:00:00.12xZ",
+                  "2019-12-31T23:59:59.999Z", "2038-01-01T00:00:00.000Z", "2026-01-01T00:00:00.000Zextra", ""] {
+        checkStamp(stamp, fast: false)
+    }
+}
+print("PASS: Codex UTC milliseconds and fallback stamps preserve exact scanner dates")
+
 // A completed scan with retained continuity gaps is current, partial evidence.
 // A read failure must remain a separate state across save/restart/recovery.
 do {
