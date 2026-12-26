@@ -28,6 +28,12 @@ struct MenuBarConfiguration: Codable, Equatable {
     var separator = "  "
     var tool: MenuBarTool? = .auto
     // Optional stored fields keep older v1 preferences decodable without resetting them.
+    // Keep new enum cases out of v1 arrays that older builds decode strictly.
+    fileprivate struct StoredTimeLeft: Codable, Equatable {
+        let index: Int
+        let enabled: Bool
+    }
+    fileprivate var storedTimeLeft: StoredTimeLeft?
     var names: Bool? = true
     var roll: Bool? = false
     var showsNames: Bool { get { names ?? true } set { names = newValue } }
@@ -54,10 +60,21 @@ struct MenuBarConfiguration: Codable, Equatable {
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         var loaded = defaults.data(forKey: key).flatMap { try? JSONDecoder().decode(MenuBarConfiguration.self, from: $0) } ?? MenuBarConfiguration()
+        if let part = loaded.storedTimeLeft {
+            loaded.order.insert(.timeLeft, at: min(max(0, part.index), loaded.order.count))
+            if part.enabled { loaded.enabled.insert(.timeLeft) }
+            loaded.storedTimeLeft = nil
+        }
         loaded.normalize(); configuration = loaded
     }
     private func save() {
-        if let data = try? JSONEncoder().encode(configuration) { defaults.set(data, forKey: key) }
+        var stored = configuration
+        if let index = stored.order.firstIndex(of: .timeLeft) {
+            stored.order.remove(at: index)
+            let enabled = stored.enabled.remove(.timeLeft) != nil
+            stored.storedTimeLeft = .init(index: index, enabled: enabled)
+        }
+        if let data = try? JSONEncoder().encode(stored) { defaults.set(data, forKey: key) }
     }
     func move(_ part: MenuBarPart, by offset: Int) {
         if MenuBarConfiguration.instrumentParts.contains(part) {
@@ -155,14 +172,14 @@ struct MenuBarPresentation {
         for (tool, reading) in instruments {
             if result.length > 0 { result.append(NSAttributedString(string: "   ")) }
             let warning = warningTools.contains(tool)
+            let timeLeft = fields.enabled.contains(.timeLeft) ? MenuBarTimeLeft(allowance: AccountAllowancePresentation(quota: quotaState(for: tool,
+                monitor: monitor, claudeQuota: claudeQuota, grokQuota: grokQuota), now: now)) : nil
             result.append(attributed(fields, meter: reading, monitor: monitor, now: now,
                 accent: warning ? .systemOrange : NSColor(tool.color(in: palette)), tool: tool,
-                claudeQuota: claudeQuota, grokQuota: grokQuota, showsName: settings.showsNames))
+                claudeQuota: claudeQuota, grokQuota: grokQuota, showsName: settings.showsNames, timeLeft: timeLeft))
             let unit = RateUnit(rawValue: settings.unit) ?? reading.unit
-            let timeLeft = MenuBarTimeLeft(allowance: AccountAllowancePresentation(quota: quotaState(for: tool,
-                monitor: monitor, claudeQuota: claudeQuota, grokQuota: grokQuota), now: now))
             spoken.append(tool.label + ", " + CompactLiveCopy.spokenRate(activity: "Working", available: reading.hasRate,
-                amount: reading.rawRate * unit.multiplier, unit: unit) + (settings.enabled.contains(.timeLeft) ? ", " + timeLeft.spoken : "")
+                amount: reading.rawRate * unit.multiplier, unit: unit) + (timeLeft.map { ", " + $0.spoken } ?? "")
                 + (warning ? ", allowance warning" : ""))
         }
         if result.length == 0 {
@@ -185,7 +202,7 @@ struct MenuBarPresentation {
         let state = quotaState(for: tool, monitor: monitor, claudeQuota: claudeQuota, grokQuota: grokQuota)
         return AccountAllowancePresentation(quota: state, now: now).estimate != nil
     }
-    static func values(_ settings: MenuBarConfiguration, meter: Tachometer, monitor: LiveMonitor, now: Date, tool: LiveTool? = nil, claudeQuota: ToolQuotaState? = nil, grokQuota: ToolQuotaState? = nil, labelQuota: Bool = true) -> [MenuBarPart: String] {
+    static func values(_ settings: MenuBarConfiguration, meter: Tachometer, monitor: LiveMonitor, now: Date, tool: LiveTool? = nil, claudeQuota: ToolQuotaState? = nil, grokQuota: ToolQuotaState? = nil, labelQuota: Bool = true, visibleOnly: Bool = false, timeLeft: MenuBarTimeLeft? = nil) -> [MenuBarPart: String] {
         let unit = RateUnit(rawValue: settings.unit) ?? meter.unit
         let amount = meter.rawRate * unit.multiplier
         let rate = CompactLiveCopy.rate(meter.hasRate, amount: amount, unit: unit)
@@ -193,6 +210,11 @@ struct MenuBarPresentation {
         let counts = "\(activity.chatCount)c \(activity.agentCount)a"
             + (activity.unknownCount > 0 ? " \(activity.unknownCount)?" : "")
             + (activity.uncertain > 0 ? " \(activity.uncertain) unconfirmed" : "")
+        let activityText = settings.compact && activity.readAt != nil ? counts : meter.status
+        if visibleOnly, settings.enabled.isSubset(of: MenuBarConfiguration.instrumentParts),
+           !settings.enabled.contains(.timeLeft) || timeLeft != nil {
+            return [.icon: "◈", .activity: activityText, .rate: rate, .timeLeft: timeLeft?.text ?? ""]
+        }
         let state = quotaState(for: tool, monitor: monitor, claudeQuota: claudeQuota, grokQuota: grokQuota)
         let allowance = AccountAllowancePresentation(quota: state, now: now)
         let estimate = allowance.estimate
@@ -206,7 +228,7 @@ struct MenuBarPresentation {
         let pace = claudeQuota.flatMap { ClaudeQuotaSource.fablePace($0, now: now) }
         let paceName = settings.enabled.contains(.fable) ? "" : "Fable "
         return [
-            .icon: "◈", .activity: settings.compact && activity.readAt != nil ? counts : meter.status,
+            .icon: "◈", .activity: activityText,
             .rate: rate,
             .quota: estimate == nil ? (quotaName.map { $0 + " quota unavailable" } ?? "Quota unavailable") : (quotaName.map { $0 + " " } ?? "") + remaining + " remaining",
             .zero: "Zero " + zero, .dial: "Speed dial " + rate,
@@ -227,9 +249,10 @@ struct MenuBarPresentation {
     static func title(_ settings: MenuBarConfiguration, meter: Tachometer, monitor: LiveMonitor, now: Date, tool: LiveTool? = nil, claudeQuota: ToolQuotaState? = nil, grokQuota: ToolQuotaState? = nil) -> String {
         (tool.map { $0.label + " · " } ?? "") + settings.title(values: values(settings, meter: meter, monitor: monitor, now: now, tool: tool, claudeQuota: claudeQuota, grokQuota: grokQuota, labelQuota: false))
     }
-    static func attributed(_ settings: MenuBarConfiguration, meter: Tachometer, monitor: LiveMonitor, now: Date, accent: NSColor? = nil, tool: LiveTool? = nil, claudeQuota: ToolQuotaState? = nil, grokQuota: ToolQuotaState? = nil, riskText: String? = nil, quotaFace: NSAttributedString? = nil, showsName: Bool = true) -> NSAttributedString {
+    static func attributed(_ settings: MenuBarConfiguration, meter: Tachometer, monitor: LiveMonitor, now: Date, accent: NSColor? = nil, tool: LiveTool? = nil, claudeQuota: ToolQuotaState? = nil, grokQuota: ToolQuotaState? = nil, riskText: String? = nil, quotaFace: NSAttributedString? = nil, showsName: Bool = true, timeLeft: MenuBarTimeLeft? = nil) -> NSAttributedString {
         let accent = accent ?? .labelColor
-        let values = values(settings, meter: meter, monitor: monitor, now: now, tool: tool, claudeQuota: claudeQuota, grokQuota: grokQuota, labelQuota: false)
+        let values = values(settings, meter: meter, monitor: monitor, now: now, tool: tool, claudeQuota: claudeQuota,
+            grokQuota: grokQuota, labelQuota: false, visibleOnly: true, timeLeft: timeLeft)
         let result = NSMutableAttributedString()
         let attributes: [NSAttributedString.Key: Any] = [.font: NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .regular), .foregroundColor: NSColor.labelColor]
         if let tool, showsName {
@@ -323,7 +346,7 @@ struct MenuBarSettingsView: View {
                         Text("Tokens / hour").tag("h")
                     }.pickerStyle(.segmented).labelsHidden()
                 }
-                Text("Each active tool keeps its own dial and rate. Follow each tool uses its live module unit; explicit units apply only to the menu bar. Allowance details stay in the popover.").font(.caption).foregroundStyle(.secondary)
+                Text("Each active tool keeps its own dial and rate. Follow each tool uses its live module unit; explicit units apply only to the menu bar. Estimated time left uses recent allowance burn. See the popover for details.").font(.caption).foregroundStyle(.secondary)
                 }.moduleSurface()
                 VStack(alignment: .leading, spacing: PageStyle.related) {
                 Label("Appearance", systemImage: "paintpalette")

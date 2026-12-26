@@ -683,7 +683,10 @@ do {
     let unnamed = MenuBarPresentation.face(selection, codex: Tachometer(), claude: running, grok: Tachometer(), monitor: monitor,
         now: date, palette: ToolPalette(), claudeQuota: current)
     assert(unnamed.string == "≈20m left" && MenuBarDial.spokenLabel(unnamed).contains("Claude"))
+    selection.order.insert(selection.order.removeLast(), at: 0)
     settings.configuration = selection
+    let stored = try JSONDecoder().decode(MenuBarConfiguration.self, from: defaults.data(forKey: "menuBarConfiguration.v1")!)
+    assert(!stored.order.contains(.timeLeft) && !stored.enabled.contains(.timeLeft), "Older builds can still decode the v1 arrays")
     assert(MenuBarPreferences(defaults: defaults).configuration == selection, "The option persists alongside all existing settings")
     print("PASS: selectable time left uses average allowance burn, preserves identity/settings, and distinguishes reset, learning, no burn, stale, failed, missing and observed zero")
 }
