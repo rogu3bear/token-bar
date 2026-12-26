@@ -6,11 +6,15 @@ struct UsageTimeline {
     var points: [DailyUsage] = []
     var minuteResolution = false
     var dailyOnly = Tokens()
+    static func usesMinutes(query: UsageQuery, bounds: (lower: Date, upper: Date, inclusive: Bool),
+                            dayCount: Int, calendar: Calendar = .current) -> Bool {
+        let last = bounds.inclusive ? bounds.upper : bounds.upper.addingTimeInterval(-0.001)
+        return query.period == 0 || calendar.isDate(bounds.lower, inSameDayAs: last) || dayCount == 1
+    }
     static func build(entries: [Entry], query: UsageQuery, now: Date, minuteResolution: Bool? = nil, calendar: Calendar = .current) -> Self {
         let days = Set(entries.map { calendar.startOfDay(for: $0.date) })
         let bounds = query.timeBounds(now: now, calendar: calendar)
-        let last = bounds.inclusive ? bounds.upper : bounds.upper.addingTimeInterval(-0.001)
-        let minute = minuteResolution ?? (query.period == 0 || calendar.isDate(bounds.lower, inSameDayAs: last) || days.count == 1)
+        let minute = minuteResolution ?? usesMinutes(query: query, bounds: bounds, dayCount: days.count, calendar: calendar)
         var result = Self(minuteResolution: minute)
         var buckets: [Date: Tokens] = [:]
         for entry in entries {

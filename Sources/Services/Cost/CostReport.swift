@@ -147,7 +147,8 @@ struct CostReport {
         let order: (CostRow, CostRow) -> Bool = { a, b in a.amounts.total == b.amounts.total ? a.id < b.id : a.amounts.total > b.amounts.total }
         result.models = models.values.sorted(by: order); result.efforts = efforts.values.sorted(by: order)
         result.days = days.values.sorted { $0.date < $1.date }
-        result.minuteResolution = UsageTimeline.build(entries: result.lines.map(\.entry), query: query, now: now).minuteResolution
+        // Days already cover every selected line, including unpriced records, after effort filtering.
+        result.minuteResolution = UsageTimeline.usesMinutes(query: query, bounds: bounds, dayCount: days.count)
         if result.minuteResolution {
             var minutes: [Date: CostAmounts] = [:]
             for line in result.lines {
