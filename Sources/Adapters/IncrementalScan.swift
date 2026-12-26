@@ -127,12 +127,8 @@ extension UsageScanner {
     func finishArchiveAcknowledgement() throws {
         guard archiveAckPending else { return }
         try checkpointWillRun?(.acknowledge)
-        try requestArchive?.acknowledge { id in
-            // Only the database contains committed IDs. Newer in-memory
-            // admissions must stay pending, even during acknowledgement retry.
-            guard let known = ledgerStore?.contains(id) else { throw RequestArchive.failure("Event identity could not be verified") }
-            return known
-        }
+        guard let ledgerStore else { throw RequestArchive.failure("The usage database is unavailable") }
+        try requestArchive?.acknowledge(using: ledgerStore)
         archiveAckPending = false
     }
 

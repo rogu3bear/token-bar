@@ -97,6 +97,17 @@ final class RequestArchive {
         if admitted, let count = cachedCount { cachedCount = count + Int(sqlite3_changes(db)) }
     }
     func acknowledge(isAdmitted: (String) throws -> Bool) throws {
+        try acknowledgePages { ids, admit in
+            for id in ids where try isAdmitted(id) { try admit(id) }
+        }
+    }
+    func acknowledge(using store: LedgerStore) throws {
+        try acknowledgePages { ids, admit in
+            // End the ledger read before mutating the archive.
+            for id in try store.committedIDs(ids) { try admit(id) }
+        }
+    }
+    private func acknowledgePages(_ visit: ([String], (String) throws -> Void) throws -> Void) throws {
         // Bounded pages avoid retaining an entire multi-million-record archive in memory.
         let read = try prepare("SELECT id FROM requests WHERE admitted=0 AND id>? ORDER BY id LIMIT 1000")
         let update = try prepare("UPDATE requests SET admitted=1 WHERE id=?")
@@ -112,7 +123,7 @@ final class RequestArchive {
             }
             guard status == SQLITE_DONE else { throw Self.failure("Pending request details could not be read") }
             guard let next = ids.last else { break }; last = next
-            for id in ids where try isAdmitted(id) {
+            try visit(ids) { id in
                 sqlite3_reset(update); bind(id, to: update, at: 1)
                 guard sqlite3_step(update) == SQLITE_DONE else { throw Self.failure("Request details could not be acknowledged") }
                 if let count = cachedCount { cachedCount = count + Int(sqlite3_changes(db)) }

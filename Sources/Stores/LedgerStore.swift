@@ -251,6 +251,17 @@ final class LedgerStore {
         }
     }
 
+    /// Share one read snapshot across a bounded page of archive lookups.
+    /// Newer in-memory admissions must stay pending, even during a retry.
+    func committedIDs(_ ids: [String]) throws -> [String] {
+        try transaction("BEGIN") {
+            try ids.filter { id in
+                guard let known = contains(id) else { throw failure("Event identity could not be verified") }
+                return known
+            }
+        }
+    }
+
     private func load() throws -> Ledger {
         try transaction("BEGIN") {
             let version = try formatVersion()
