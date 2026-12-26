@@ -886,6 +886,28 @@ func continuityFixture(_ name: String, at date: Date = now) throws -> (UsageScan
     _ = owner.scan(historical: date == oldDate, changedPaths: [file]); try owner.saveIfNeeded(force: true)
     return (owner, file, state)
 }
+// Keep the test small by placing the partial snapshot limit at either side of
+// the next admission. The first two entries are already committed.
+for limit in [2, 3] {
+    let (owner, file, _) = try continuityFixture("partial-limit-\(limit)")
+    let saved = owner.ledger.entries
+    assert(saved.count == 2)
+    owner.partialSnapshotEntryLimit = limit
+    var partials: [Int] = [], progress: [Int] = []
+    owner.onSnapshot = { partials.append($0.entries.count) }
+    let append = try FileHandle(forWritingTo: file)
+    try append.seekToEnd()
+    try append.write(contentsOf: continuityRecord("C", 300, at: now.addingTimeInterval(1)))
+    try append.close()
+    let final = owner.scan(changedPaths: [file], progress: { done, _ in progress.append(done) })
+    assert(partials == (limit == 3 ? [3] : []), "Only bounded partials reach a responsive consumer")
+    assert(progress == [0, 1], "File progress continues independently of partial snapshots")
+    assert(final.entries == owner.ledger.entries && final.entries == saved + final.additions &&
+           final.additions.map(\.tokens.input) == [100] && final.entries.reduce(0) { $0 + $1.tokens.input } == 300,
+           "The completed scan includes all usage and the exact append on either side of the limit")
+}
+print("PASS: partial snapshot limit preserves file progress and complete scan results")
+
 for historical in [false, true] {
     let date = historical ? oldDate : now
     let (owner, file, state) = try continuityFixture("overlap-\(historical)", at: date)
