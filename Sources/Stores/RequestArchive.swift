@@ -31,8 +31,10 @@ final class RequestArchive {
             sqlite3_busy_timeout(db, 3000)
             if !readOnly {
                 try execute("CREATE TABLE IF NOT EXISTS requests (id TEXT PRIMARY KEY, group_key TEXT NOT NULL, date REAL NOT NULL, payload BLOB NOT NULL, admitted INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID")
-                try execute("CREATE INDEX IF NOT EXISTS request_dates ON requests(admitted, date)")
-                try execute("CREATE INDEX IF NOT EXISTS request_pending ON requests(admitted,id)")
+                // Pending details need only the acknowledgement index. Keep the existing
+                // names so opening an older archive never rebuilds its full indexes.
+                try execute("CREATE INDEX IF NOT EXISTS request_dates ON requests(date,id) WHERE admitted=1")
+                try execute("CREATE INDEX IF NOT EXISTS request_pending ON requests(id) WHERE admitted=0")
                 try execute("CREATE INDEX IF NOT EXISTS request_groups ON requests(group_key)")
                 try PrivateFile.protect(url)
             }
@@ -550,8 +552,8 @@ extension RequestArchive {
             guard status == SQLITE_DONE else { throw Self.failure("Older request details could not be read for packing") }
             try flush()
             try execute("""
-                CREATE INDEX packing.request_dates ON requests(admitted, date);
-                CREATE INDEX packing.request_pending ON requests(admitted,id);
+                CREATE INDEX packing.request_dates ON requests(date,id) WHERE admitted=1;
+                CREATE INDEX packing.request_pending ON requests(id) WHERE admitted=0;
                 CREATE INDEX packing.request_groups ON requests(group_key);
                 COMMIT;
                 """)
