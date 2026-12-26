@@ -459,21 +459,24 @@ do {
     scanner.appliesRetention = true
     scanner.ledger.started = now.addingTimeInterval(-200 * 86400)
     var clock = now.addingTimeInterval(-150 * 86400), next = 0, loose: [Int] = []
+    let monthly = 12_000
     for _ in 0..<5 {
         clock = clock.addingTimeInterval(30 * 86400)
-        for index in next..<next + 2_000 {
-            var value = sample(index, daysAgo: 0); value.date = clock.addingTimeInterval(-Double(index - next) * 1296)
+        try scanner.requestArchive!.begin()
+        for index in next..<next + monthly {
+            var value = sample(index, daysAgo: 0); value.date = clock.addingTimeInterval(-Double(index - next) * 216)
             admit(scanner, value)
         }
-        next += 2_000
+        try scanner.requestArchive!.commit()
+        next += monthly
         try scanner.saveIfNeeded(force: true)
-        try scanner.maintainRetention(now: clock, minimumRows: 1)
+        try scanner.maintainRetention(now: clock)
         loose.append(try scanner.requestArchive!.packable(before: LedgerRetention.cutoff(now: clock)).loose)
     }
     let retained = try scanner.requestArchive!.count
     print("retention months: unpacked \(loose), retained \(retained) of \(next)")
-    // One 35-day window holds about 2,350 of these rows; a pass waits for a further quarter.
-    check(loose.allSatisfy { $0 <= 3_200 } && retained == next, "Months of use keep one window of unpacked rows and every request")
+    // About 14,000 rows per window. Both month 3 and month 5 cross the real 20,000-row threshold.
+    check(loose[2] < loose[1] && loose[4] < loose[3] && loose.max()! <= 27_000 && retained == next, "Months of use keep one window of unpacked rows and every request")
     let final = scanner.ledger.entries
     func pages(_ url: URL) -> (total: Int, free: Int) {
         var handle: OpaquePointer?, query: OpaquePointer?, result: [Int] = []

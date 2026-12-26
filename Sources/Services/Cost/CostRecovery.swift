@@ -171,6 +171,12 @@ extension UsageScanner {
         // The rollback snapshot includes the committed identity table as well as usage.
         let original = ledger.entries
         var rollback: URL?
+        defer {
+            if appliesRetention, let rollback {
+                // A failed save must leave its own durable rollback available for retry.
+                LedgerRetention.removeSurplusRollbacks(beside: stateURL, preserving: rollback)
+            }
+        }
         func preserveRollback() throws {
             guard let ledgerStore else { throw RequestArchive.failure("The usage database is unavailable") }
             let backup = stateURL.deletingLastPathComponent().appendingPathComponent("ledger-before-cost-" + UUID().uuidString + ".sqlite")
@@ -204,9 +210,9 @@ extension UsageScanner {
         rebuildHistoricalIndex()
         markDirty()
         try saveIfNeeded(force: true)
-        if appliesRetention {
-            // A copy whose recovery cannot be verified stays, under the shared cap.
-            if let rollback, recoveryIsVerified(original: original) { try? FileManager.default.removeItem(at: rollback) }
+        if appliesRetention, let copy = rollback, recoveryIsVerified(original: original) {
+            try? FileManager.default.removeItem(at: copy)
+            rollback = nil
             LedgerRetention.removeSurplusRollbacks(beside: stateURL)
         }
         return summary

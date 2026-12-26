@@ -330,9 +330,34 @@ do {
     }
     let kept = try (0..<4).map { _ in try recover() }
     check(kept == [1, 2, 3, 4], "Without retention each changed recovery leaves a rollback copy")
-    scanner.appliesRetention = true
+    let suite = "test.retention." + UUID().uuidString
+    let preferences = UserDefaults(suiteName: suite)!
+    defer { preferences.removePersistentDomain(forName: suite) }
+    scanner.appliesRetention = LedgerRetention.applies(defaults: preferences, preview: false)
+    check(!LedgerRetention.applies(defaults: preferences, preview: true), "Preview stores never apply retention")
+    preferences.set(false, forKey: LedgerRetention.applyKey)
+    check(!LedgerRetention.applies(defaults: preferences, preview: false), "An explicit opt-out remains effective")
+    preferences.set(true, forKey: LedgerRetention.applyKey)
+    check(!LedgerRetention.applies(defaults: preferences, preview: true), "An explicit opt-in cannot affect previews")
     let bounded = try (0..<4).map { _ in try recover() }
     check(bounded == [2, 2, 2, 2], "A verified recovery removes its own copy and older copies stay capped")
+    for _ in 0..<3 {
+        scanner.ledger.costMetadataVersion = 1; scanner.markDirty()
+        try scanner.saveIfNeeded(force: true)
+        let previous = Set(LedgerRetention.rollbacks(beside: state).map(\.url))
+        enum Failure: Error { case interrupted }
+        scanner.checkpointWillRun = { if $0 == .commit { throw Failure.interrupted } }
+        do { _ = try scanner.recoverCostDetails(); check(false, "Expected the recovery commit to fail") }
+        catch Failure.interrupted {}
+        scanner.checkpointWillRun = nil
+        let copies = LedgerRetention.rollbacks(beside: state)
+        let newCopies = copies.filter { !previous.contains($0.url) }
+        check(copies.count == 2 && newCopies.count == 1, "Failed recovery retains its own copy within the cap")
+        let backup = try LedgerStore.read(newCopies[0].url)
+        check(backup.costMetadataVersion == 1 && LedgerRetention.usage(backup.entries) == usage, "Failure leaves the pre-recovery ledger readable")
+    }
+    try scanner.saveIfNeeded(force: true)
+    print("recovery copies: disabled \(kept), default \(bounded), after failures \(LedgerRetention.rollbacks(beside: state).count)")
     let changed = scanner.ledger.entries.dropLast()
     check(!scanner.recoveryIsVerified(original: Array(changed)), "A recovery whose totals differ is not verified")
 }

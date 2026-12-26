@@ -116,6 +116,15 @@ legacy path and bundle identity preserve existing history and preferences.
 Records can include account labels, project paths, task identities and token
 counts. CSV exports can include those labels and paths.
 
+Starting with the next build after 0.2.2, Token Bar removes verified recovery
+backups and keeps at most two unverified or older copies. It periodically packs
+usage older than 35 days without deleting history. Compressed rows and identity
+records still grow with usage. **Older builds cannot open a packed store.**
+Before upgrading, quit Token Bar and copy the entire directory if you may need
+to downgrade. To keep automatic maintenance off, run
+`defaults write local.star.CodexTokenBar ledgerRetention.apply -bool false`
+before first launch. Disabling maintenance does not unpack an existing store.
+
 Saved usage is loaded before scanning. File cursors and identities persist, so
 reopening the app checks for changes without replaying unchanged transcripts.
 History and Cost reuse in-memory report results during the app session; those

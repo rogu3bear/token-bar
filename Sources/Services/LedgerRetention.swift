@@ -12,8 +12,11 @@ enum LedgerRetention {
     /// Below this many older rows a rewrite costs more disk writes than it saves.
     static let minimumRows = 20_000
     static let interval: TimeInterval = 86400
-    /// `defaults write local.star.CodexTokenBar ledgerRetention.apply -bool true`
     static let applyKey = "ledgerRetention.apply"
+
+    static func applies(defaults: UserDefaults, preview: Bool) -> Bool {
+        !preview && (defaults.object(forKey: applyKey) == nil || defaults.bool(forKey: applyKey))
+    }
 
     static func cutoff(now: Date) -> Date { Calendar.current.startOfDay(for: now.addingTimeInterval(-window)) }
 
@@ -29,8 +32,12 @@ enum LedgerRetention {
             return (url, date, values.fileSize ?? 0)
         }.sorted { $0.date == $1.date ? $0.url.path > $1.url.path : $0.date > $1.date }.map { ($0.url, $0.bytes) }
     }
-    static func removeSurplusRollbacks(beside stateURL: URL) {
-        for copy in rollbacks(beside: stateURL).dropFirst(rollbackCap) { try? FileManager.default.removeItem(at: copy.url) }
+    static func removeSurplusRollbacks(beside stateURL: URL, preserving active: URL? = nil) {
+        // The recovery in progress owns the newest snapshot even if the clock moved back.
+        let others = rollbacks(beside: stateURL).filter { $0.url.lastPathComponent != active?.lastPathComponent }
+        for copy in others.dropFirst(active == nil ? rollbackCap : rollbackCap - 1) {
+            try? FileManager.default.removeItem(at: copy.url)
+        }
     }
 
     /// What a pass would do, without changing anything. File names, sizes and counts only.
