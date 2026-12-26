@@ -100,7 +100,7 @@ import ServiceManagement
         }
     }
     private func scheduleSave(retrying: Bool = false) {
-        guard scanner.needsSave else { return }
+        guard scanner.loadError == nil, scanner.needsSave else { return }
         saveWork?.cancel()
         let delay = retrying ? 15 : max(0, UsageScanner.saveInterval - Date().timeIntervalSince(scanner.lastSave))
         let work = DispatchWorkItem { [weak self] in
@@ -143,7 +143,8 @@ import ServiceManagement
         let claudeHome = previewRoot == nil ? HarnessDiscovery.claudeCode() : nil
         let openCodeHome = previewRoot == nil ? HarnessDiscovery.openCode() : nil
         usageStore = UsageStore(scanner: UsageScanner(home: home, stateURL: support.appendingPathComponent("CodexTokenBar/ledger.json"),
-                               grokHome: grokHome, claudeHome: claudeHome, openCodeHome: openCodeHome), referenceDate: referenceDate)
+                               grokHome: grokHome, claudeHome: claudeHome, openCodeHome: openCodeHome,
+                               scanBudget: previewRoot == nil ? .local(support) : nil), referenceDate: referenceDate)
         signIns = SignInTimeline(home: home, file: support.appendingPathComponent("CodexTokenBar/sign-ins.json"))
         let claudeConfig = previewRoot.map { $0.appendingPathComponent("claude.json") }
             ?? ProcessInfo.processInfo.environment["CLAUDE_CONFIG_DIR"].map { URL(fileURLWithPath: $0).appendingPathComponent(".claude.json") }
@@ -291,7 +292,14 @@ import ServiceManagement
             }, progress: { done, total in
                 showProgress(.codex(completed: done, total: total), completed: done, total: total)
             })
-            if history { result = self.scanner.scan() }
+            if history && self.scanner.loadError == nil { result = self.scanner.scan() }
+            if let error = self.scanner.loadError {
+                DispatchQueue.main.async {
+                    self.pendingPaths = []; self.pendingDiscovery = false
+                    self.busy = false; self.progress = nil; self.message = error
+                }
+                return
+            }
             DispatchQueue.main.async { [result] in self.publish(result) }
             var recovery = self.scanner.ledger.costRecoverySummary
             if history && (recoverCosts || ((self.scanner.ledger.costMetadataVersion ?? 0) < 2 && self.scanner.ledger.entries.contains(where: { ($0.costMetadataVersion ?? 0) < 2 }))) {

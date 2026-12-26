@@ -470,7 +470,7 @@ extension RequestArchive {
     /// packed, prove both files hold the same rows, then replace it atomically.
     /// Any failure leaves the original archive in place. Readers holding the
     /// original file finish on it. Called only by the scanner's serial owner.
-    func pack(before cutoff: Date) throws {
+    func pack(before cutoff: Date, budget: ScanBudget? = nil) throws {
         guard !inTransaction else { throw Self.failure("Request details are busy; packing waits for the next pass") }
         let files = FileManager.default
         let directory = url.deletingLastPathComponent()
@@ -493,7 +493,7 @@ extension RequestArchive {
             defer { sqlite3_exec(db, "DETACH DATABASE packing", nil, nil, nil) }
             // Nothing reads the new file until it is verified and synchronized.
             try execute("PRAGMA packing.journal_mode=OFF; PRAGMA packing.synchronous=OFF")
-            try writePacked(before: cutoff.timeIntervalSince1970)
+            try writePacked(before: cutoff.timeIntervalSince1970, budget: budget)
         }
         do {
             let copy = try RequestArchive(url: temporary, readOnly: true)
@@ -518,7 +518,7 @@ extension RequestArchive {
     }
     static func packingURL(for url: URL) -> URL { url.appendingPathExtension("packing") }
 
-    private func writePacked(before cutoff: Double) throws {
+    private func writePacked(before cutoff: Double, budget: ScanBudget?) throws {
         try execute("""
             BEGIN;
             CREATE TABLE packing.requests (id TEXT PRIMARY KEY, group_key TEXT NOT NULL, date REAL NOT NULL, payload BLOB NOT NULL, admitted INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
@@ -541,6 +541,7 @@ extension RequestArchive {
             var rows: [StoredRequest] = []
             func flush() throws {
                 guard let first = rows.first, let last = rows.last else { return }
+                try budget?.check()
                 let payload = try PackedRows.encode(rows.map(\.fields))
                 try run("INSERT INTO packing.request_packs(first,last,count,payload) VALUES(?,?,?,?)") {
                     sqlite3_bind_double($0, 1, first.date); sqlite3_bind_double($0, 2, last.date)
