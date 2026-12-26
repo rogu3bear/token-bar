@@ -346,6 +346,9 @@ final class UsageScanner {
         historicalIndex = [:]
         for (index, entry) in ledger.entries.enumerated() where entry.bucket == "day" { historicalIndex[historyKey(entry)] = index }
     }
+    func codexDate(_ stamp: String) -> Date? {
+        CodexEventTime.milliseconds(stamp) ?? iso.date(from: stamp) ?? plainISO.date(from: stamp)
+    }
     func consume(_ data: Data, session: String, cursor: inout Cursor, account: Account?, poll: Date, historical: Bool = false, continuous: Bool = true, replaySession: String? = nil) {
         // Ignore prompt-bearing records without decoding them.
         guard ["token_count", "turn_context", "session_meta"].contains(where: { data.range(of: Data($0.utf8)) != nil }) else { return }
@@ -389,7 +392,7 @@ final class UsageScanner {
             return
         }
         guard root["type"] as? String == "event_msg", payload["type"] as? String == "token_count",
-              let stamp = root["timestamp"] as? String, let date = iso.date(from: stamp) ?? plainISO.date(from: stamp) else { return }
+              let stamp = root["timestamp"] as? String, let date = codexDate(stamp) else { return }
         guard let info = payload["info"] as? [String: Any], let raw = info["total_token_usage"] as? [String: Any] else { return }
         let total = Tokens(raw)
         let last = (info["last_token_usage"] as? [String: Any]).map { Tokens($0) }

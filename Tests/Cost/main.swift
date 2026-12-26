@@ -330,9 +330,34 @@ do {
     }
     let kept = try (0..<4).map { _ in try recover() }
     check(kept == [1, 2, 3, 4], "Without retention each changed recovery leaves a rollback copy")
-    scanner.appliesRetention = true
+    let suite = "test.retention." + UUID().uuidString
+    let preferences = UserDefaults(suiteName: suite)!
+    defer { preferences.removePersistentDomain(forName: suite) }
+    scanner.appliesRetention = LedgerRetention.applies(defaults: preferences, preview: false)
+    check(!LedgerRetention.applies(defaults: preferences, preview: true), "Preview stores never apply retention")
+    preferences.set(false, forKey: LedgerRetention.applyKey)
+    check(!LedgerRetention.applies(defaults: preferences, preview: false), "An explicit opt-out remains effective")
+    preferences.set(true, forKey: LedgerRetention.applyKey)
+    check(!LedgerRetention.applies(defaults: preferences, preview: true), "An explicit opt-in cannot affect previews")
     let bounded = try (0..<4).map { _ in try recover() }
     check(bounded == [2, 2, 2, 2], "A verified recovery removes its own copy and older copies stay capped")
+    for _ in 0..<3 {
+        scanner.ledger.costMetadataVersion = 1; scanner.markDirty()
+        try scanner.saveIfNeeded(force: true)
+        let previous = Set(LedgerRetention.rollbacks(beside: state).map(\.url))
+        enum Failure: Error { case interrupted }
+        scanner.checkpointWillRun = { if $0 == .commit { throw Failure.interrupted } }
+        do { _ = try scanner.recoverCostDetails(); check(false, "Expected the recovery commit to fail") }
+        catch Failure.interrupted {}
+        scanner.checkpointWillRun = nil
+        let copies = LedgerRetention.rollbacks(beside: state)
+        let newCopies = copies.filter { !previous.contains($0.url) }
+        check(copies.count == 2 && newCopies.count == 1, "Failed recovery retains its own copy within the cap")
+        let backup = try LedgerStore.read(newCopies[0].url)
+        check(backup.costMetadataVersion == 1 && LedgerRetention.usage(backup.entries) == usage, "Failure leaves the pre-recovery ledger readable")
+    }
+    try scanner.saveIfNeeded(force: true)
+    print("recovery copies: disabled \(kept), default \(bounded), after failures \(LedgerRetention.rollbacks(beside: state).count)")
     let changed = scanner.ledger.entries.dropLast()
     check(!scanner.recoveryIsVerified(original: Array(changed)), "A recovery whose totals differ is not verified")
 }
@@ -380,6 +405,24 @@ var dayCost = entry(costMinuteDay); dayCost.bucket = "day"
 let dailyCost = CostReport.build(source: [dayCost], query: UsageQuery(), catalog: [:], now: costMinuteNow)
 check(dailyCost.timeline.isEmpty && dailyCost.dailyOnlyAmount.total == dailyCost.amounts.total, "A daily cost bucket cannot invent a midnight measurement")
 print("PASS: minute cost timeline reconciles and daily-only estimates remain outside the minute line")
+
+do {
+    let prior = Calendar.current.date(byAdding: .day, value: -1, to: costMinuteNow)!
+    let selected = [entry(prior, model: "unknown", effort: "low"), entry(costMinuteNow, effort: "high")]
+    let all = UsageQuery(period: 1)
+    let mixed = CostReport.build(source: selected, query: all, catalog: [:], now: costMinuteNow)
+    check(!mixed.minuteResolution && mixed.timeline.count == 2 && mixed.timeline.first?.unpricedTokens == selected[0].tokens.total,
+          "A day with only unpriced records still counts toward daily resolution")
+    let filtered = CostReport.build(source: selected, query: all, catalog: [:], effort: "high", now: costMinuteNow)
+    check(filtered.minuteResolution && filtered.timeline.count == 1 && filtered.timeline.first?.amounts.total == filtered.amounts.total,
+          "Filtering to one day of effort switches a broad selection to cumulative minutes")
+    let custom = UsageQuery(period: 4, start: prior, end: prior)
+    check(CostReport.build(source: [], query: custom, catalog: [:], now: costMinuteNow).minuteResolution,
+          "An empty custom day ends at exclusive midnight and still uses minutes")
+    check(!CostReport.build(source: [], query: all, catalog: [:], now: costMinuteNow).minuteResolution,
+          "An empty all-time selection stays daily")
+}
+print("PASS: cost resolution follows filtered days, unpriced records and empty selection bounds")
 
 let emptySelection = CostReport.build(source: rows, query: UsageQuery(period: 1, model: "no-matching-model"), catalog: [:], now: now)
 check(emptySelection.calculatedAt == now && emptySelection.coverage == nil && !emptySelection.hasPricedRecords, "Empty selection has no coverage denominator or estimate")

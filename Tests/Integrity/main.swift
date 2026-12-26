@@ -1,6 +1,7 @@
 import SQLite3
 import Foundation
 import SwiftUI
+import CryptoKit
 
 func check(_ condition: @autoclosure () -> Bool, _ message: String) { precondition(condition(), message) }
 
@@ -12,6 +13,12 @@ check(EventIdentity.hash("a") == EventIdentity.hash(Data("a".utf8)),
       "Text and data hash the same bytes")
 check(EventIdentity.hash("a") != EventIdentity.hash("b"),
       "Distinct events stay distinct")
+check(EventIdentity.hash(Data()) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "Empty input retains the known SHA-256 digest")
+for data in [Data("codex|session-π|initial".utf8), Data(0...255), Data(repeating: 0, count: 4096)] {
+    let savedID = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    check(EventIdentity.hash(data) == savedID, "Existing checkpoints and usage identities remain byte-for-byte compatible")
+}
 print("PASS: event identity is one lowercase SHA-256 hex face")
 
 let good = String(repeating: "a", count: 64)
@@ -251,6 +258,62 @@ check(UsageTimeline.dailyOnlyCaption("$1.23", additionalTokens: false)
       "Cost names extra dollars whose minute timing is unavailable")
 print("PASS: History and Cost share one daily-only unavailable-timing caption")
 
+// A pre-existing archive keeps its full indexes until an ordinary packing pass.
+do {
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".sqlite")
+    defer { try? FileManager.default.removeItem(at: url) }
+    func partialIndexes() -> Int {
+        var db: OpaquePointer?, query: OpaquePointer?
+        check(sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, "Inspect synthetic archive")
+        defer { sqlite3_finalize(query); sqlite3_close(db) }
+        let sql = "SELECT COUNT(*) FROM pragma_index_list('requests') WHERE partial=1 AND name IN ('request_pending','request_dates')"
+        check(sqlite3_prepare_v2(db, sql, -1, &query, nil) == SQLITE_OK && sqlite3_step(query) == SQLITE_ROW, "Read archive indexes")
+        return Int(sqlite3_column_int(query, 0))
+    }
+    let stamp = Date(timeIntervalSince1970: 1_700_000_000)
+    let ids = (0..<1003).map { EventIdentity.hash("pending-\($0)") }.sorted()
+    do {
+        let archive = try RequestArchive(url: url)
+        check(partialIndexes() == 2, "Fresh archive indexes separate pending and admitted rows")
+        try archive.begin()
+        for id in ids.reversed() { try archive.record(entry(date: stamp, fingerprint: id)) }
+        try archive.commit()
+    }
+    var db: OpaquePointer?
+    let legacy = """
+        DROP INDEX request_pending;
+        DROP INDEX request_dates;
+        CREATE INDEX request_pending ON requests(admitted,id);
+        CREATE INDEX request_dates ON requests(admitted,date);
+        """
+    check(sqlite3_open(url.path, &db) == SQLITE_OK && sqlite3_exec(db, legacy, nil, nil, nil) == SQLITE_OK, "Set up legacy indexes")
+    sqlite3_close(db)
+    do {
+        let archive = try RequestArchive(url: url)
+        check(partialIndexes() == 0, "Opening an existing archive leaves its full indexes in place")
+        try archive.acknowledge { $0 == ids[1] }
+        try archive.pack(before: stamp.addingTimeInterval(1))
+        check(partialIndexes() == 2 && archive.hasPacks, "Packing builds separate indexes for loose rows")
+        var visited = 0
+        do {
+            try archive.acknowledge { _ in
+                visited += 1
+                if visited == 1001 { throw RequestArchive.failure("Synthetic second-page failure") }
+                return true
+            }
+            preconditionFailure("Expected a second-page failure")
+        } catch {}
+        check(visited == 1001 && (try! archive.count) == 1, "No partial visibility after a later page fails")
+    }
+    let reopened = try RequestArchive(url: url)
+    try reopened.acknowledge { $0 != ids[0] }
+    var visible: [String] = []
+    try reopened.forEach { visible.append($0.recordID!) }
+    check(visible == Array(ids.dropFirst()) && (try! reopened.count) == visible.count,
+          "Retry merges equal-date packed and loose rows in ID order while unverified details remain hidden")
+}
+print("PASS: archive indexes retain legacy compatibility, pending retry and ordered visibility across packing")
+
 // Retention: older rows are packed without loss, and nothing the app shows moves.
 do {
     let files = FileManager.default
@@ -368,6 +431,18 @@ do {
     for index in total..<total + 40 { admit(scanner, sample(index, daysAgo: 45 + Double(index % 9))) }
     try scanner.saveIfNeeded(force: true)
     let delayed = try shown(scanner), delayedDigest = try scanner.requestArchive!.contentDigest()
+    let working = RequestArchive.packingURL(for: scanner.requestArchiveURL)
+    try files.createDirectory(at: working, withIntermediateDirectories: false)
+    let sentinel = working.appendingPathComponent("unrelated")
+    try Data([42]).write(to: sentinel)
+    do {
+        try scanner.requestArchive!.pack(before: LedgerRetention.cutoff(now: now))
+        preconditionFailure("Packing must refuse a directory at the working path")
+    } catch {}
+    check((try! Data(contentsOf: sentinel)) == Data([42]) && (try! scanner.requestArchive!.contentDigest()) == delayedDigest,
+          "A working directory collision preserves its contents and the archive")
+    try files.removeItem(at: working)
+    try Data("incomplete".utf8).write(to: working)
     // A pass waits for a quarter of the unpacked rows, so run this one directly.
     try scanner.requestArchive!.pack(before: LedgerRetention.cutoff(now: now))
     check(try! scanner.requestArchive!.packable(before: LedgerRetention.cutoff(now: now)).older == 0, "A later pass packs delayed records")
@@ -396,21 +471,24 @@ do {
     scanner.appliesRetention = true
     scanner.ledger.started = now.addingTimeInterval(-200 * 86400)
     var clock = now.addingTimeInterval(-150 * 86400), next = 0, loose: [Int] = []
+    let monthly = 12_000
     for _ in 0..<5 {
         clock = clock.addingTimeInterval(30 * 86400)
-        for index in next..<next + 2_000 {
-            var value = sample(index, daysAgo: 0); value.date = clock.addingTimeInterval(-Double(index - next) * 1296)
+        try scanner.requestArchive!.begin()
+        for index in next..<next + monthly {
+            var value = sample(index, daysAgo: 0); value.date = clock.addingTimeInterval(-Double(index - next) * 216)
             admit(scanner, value)
         }
-        next += 2_000
+        try scanner.requestArchive!.commit()
+        next += monthly
         try scanner.saveIfNeeded(force: true)
-        try scanner.maintainRetention(now: clock, minimumRows: 1)
+        try scanner.maintainRetention(now: clock)
         loose.append(try scanner.requestArchive!.packable(before: LedgerRetention.cutoff(now: clock)).loose)
     }
     let retained = try scanner.requestArchive!.count
     print("retention months: unpacked \(loose), retained \(retained) of \(next)")
-    // One 35-day window holds about 2,350 of these rows; a pass waits for a further quarter.
-    check(loose.allSatisfy { $0 <= 3_200 } && retained == next, "Months of use keep one window of unpacked rows and every request")
+    // About 14,000 rows per window. Both month 3 and month 5 cross the real 20,000-row threshold.
+    check(loose[2] < loose[1] && loose[4] < loose[3] && loose.max()! <= 27_000 && retained == next, "Months of use keep one window of unpacked rows and every request")
     let final = scanner.ledger.entries
     func pages(_ url: URL) -> (total: Int, free: Int) {
         var handle: OpaquePointer?, query: OpaquePointer?, result: [Int] = []

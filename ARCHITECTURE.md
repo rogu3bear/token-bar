@@ -419,8 +419,9 @@ replaying every transcript.
   Large imports, entry reordering during compaction or cost recovery, and large
   per-provider diagnostic values can touch many pages in one transaction. Cost
   recovery takes a full SQLite rollback snapshot before changing saved history.
-- `LedgerRetention` owns what stays on disk. It is report-only until the
-  `ledgerRetention.apply` preference is set; `--ledger-retention-report [ledger.json]`
+- `LedgerRetention` owns what stays on disk. Normal launches enable maintenance
+  unless `ledgerRetention.apply` is explicitly false. Previews skip it.
+  `--ledger-retention-report [ledger.json]`
   prints what a pass would do and changes nothing. A pass runs at most daily on
   the scanner queue, after a history read. The window is 35 days: the longest
   rolling report is 30, plus margin for calendar boundaries and delayed records.

@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import SQLite3
 
 func check(_ condition: @autoclosure () -> Bool, _ message: String) { precondition(condition(), message) }
 func date(_ day: String) -> Date { ProviderUsage.dayDate(day)! }
@@ -391,6 +392,41 @@ do {
     try retry.saveIfNeeded(force: true)
     let finalCount = try retry.requestArchive!.count
     check(finalCount == 2 && !retry.needsSave, "Final flush settles new usage and checkpoint work")
+    do {
+        let owner = makeScanner("paged-retry")
+        let archive = owner.requestArchive!
+        try archive.begin()
+        let durable = Set((0..<1500).map { checkpointAdmit(owner, "durable-\($0)") })
+        try archive.commit()
+        // Abort at the last durable ID in sorted order, after at least one full page.
+        func archiveSQL(_ sql: String) {
+            var db: OpaquePointer?
+            check(sqlite3_open_v2(owner.requestArchiveURL.path, &db, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK,
+                  "Open the synthetic archive")
+            defer { sqlite3_close(db) }
+            check(sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK, "Configure late acknowledgement failure")
+        }
+        archiveSQL("""
+            CREATE TRIGGER fail_late BEFORE UPDATE OF admitted ON requests WHEN OLD.id='\(durable.max()!)'
+            BEGIN SELECT RAISE(ABORT, 'synthetic acknowledgement failure'); END;
+            """)
+        do { try owner.saveIfNeeded(force: true); preconditionFailure("Expected late acknowledgement failure") } catch {}
+        let rolledBack = try archive.count
+        check(rolledBack == 0 && owner.archiveAckPending && owner.persistenceCount == 1,
+              "A later failure rolls back earlier pages without losing the committed ledger")
+        archiveSQL("DROP TRIGGER fail_late")
+        try archive.begin()
+        let pending = Set((0..<1100).map { checkpointAdmit(owner, "pending-\($0)") })
+        try archive.commit()
+        try owner.finishArchiveAcknowledgement()
+        var visible = Set<String>()
+        try archive.forEach { visible.insert($0.recordID!) }
+        check(visible == durable && owner.ledger.eventIDs == pending && owner.persistenceCount == 1,
+              "A mixed-page retry admits exactly the committed identities")
+    }
+    let restarted = makeScanner("paged-retry")
+    let restartCount = try restarted.requestArchive!.count
+    check(restarted.loadError == nil && restartCount == 1500, "Restart leaves the uncommitted pages hidden")
     let transactionRetry = makeScanner("commit-retry")
     _ = checkpointAdmit(transactionRetry, "commit-retry")
     transactionRetry.checkpointWillRun = { if $0 == .commit { throw RequestArchive.failure("Synthetic pre-commit failure") } }
@@ -534,6 +570,38 @@ for version in [1, 2] {
     check(missing.loadError?.contains("database is missing") == true && !FileManager.default.fileExists(atPath: db.path),
           "A missing migrated store must not reimport stale legacy state")
 }
+
+let malformedV2Cases: [(String, Int?, String)] = [
+    ("mismatched-count", 2, "entry count"),
+    ("missing-count", nil, "checkpoint is invalid"),
+]
+for (name, baseCount, expectedError) in malformedV2Cases {
+    let url = root.appendingPathComponent("legacy-v2-\(name).json")
+    let checkpointURL = UsageScanner.metadataURL(for: url)
+    var legacy = Ledger()
+    let baseline = UUID()
+    legacy.checkpointID = baseline
+    legacy.entries = [entry("2026-09-07", id: "baseline")]
+    var metadata = legacy
+    metadata.entries = []
+    let checkpoint = LedgerMetadataCheckpoint(version: 2, baseline: baseline, metadata: metadata,
+                                              baseCount: baseCount, appended: [entry("2026-09-07", id: "appended")])
+    let original = try JSONEncoder().encode(legacy)
+    let sidecar = try JSONEncoder().encode(checkpoint)
+    try PrivateCache.write(original, to: url)
+    try PrivateCache.write(sidecar, to: checkpointURL)
+
+    let scanner = UsageScanner(home: root, stateURL: url)
+    check(scanner.loadError?.contains(expectedError) == true, "Reject malformed v2 checkpoint: " + name)
+    do {
+        try scanner.saveIfNeeded(force: true)
+        preconditionFailure("A malformed v2 checkpoint must block quit flush")
+    } catch {}
+    check(try! Data(contentsOf: url) == original && (try! Data(contentsOf: checkpointURL)) == sidecar &&
+          !FileManager.default.fileExists(atPath: LedgerStore.url(for: url).path),
+          "Refused migration preserves both legacy files and publishes no database")
+}
+print("PASS: malformed v2 migration refuses a missing or mismatched base count and preserves the original files")
 
 for change in ["none", "ledger", "checkpoint", "index"] {
     let url = root.appendingPathComponent("unsealed-\(change).json")

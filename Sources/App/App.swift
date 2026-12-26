@@ -179,7 +179,7 @@ import ServiceManagement
         grokQuota = GrokQuotaMonitor(home: grokHome, enabled: previewRoot == nil)
         live = LiveMonitor(home: home, stateURL: support.appendingPathComponent("CodexTokenBar/live-accounts.json"))
         snapshot = scanner.currentSnapshot()
-        scanner.appliesRetention = previewRoot == nil && defaults.bool(forKey: LedgerRetention.applyKey)
+        scanner.appliesRetention = LedgerRetention.applies(defaults: defaults, preview: previewRoot != nil)
         snapshot.updated = nil // Loading saved history is not a successful source scan.
         scanner.onSnapshot = { [weak self] result in
             DispatchQueue.main.async { self?.publish(result) }

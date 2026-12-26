@@ -31,8 +31,10 @@ final class RequestArchive {
             sqlite3_busy_timeout(db, 3000)
             if !readOnly {
                 try execute("CREATE TABLE IF NOT EXISTS requests (id TEXT PRIMARY KEY, group_key TEXT NOT NULL, date REAL NOT NULL, payload BLOB NOT NULL, admitted INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID")
-                try execute("CREATE INDEX IF NOT EXISTS request_dates ON requests(admitted, date)")
-                try execute("CREATE INDEX IF NOT EXISTS request_pending ON requests(admitted,id)")
+                // Pending details need only the acknowledgement index. Keep the existing
+                // names so opening an older archive never rebuilds its full indexes.
+                try execute("CREATE INDEX IF NOT EXISTS request_dates ON requests(date,id) WHERE admitted=1")
+                try execute("CREATE INDEX IF NOT EXISTS request_pending ON requests(id) WHERE admitted=0")
                 try execute("CREATE INDEX IF NOT EXISTS request_groups ON requests(group_key)")
                 try PrivateFile.protect(url)
             }
@@ -97,6 +99,17 @@ final class RequestArchive {
         if admitted, let count = cachedCount { cachedCount = count + Int(sqlite3_changes(db)) }
     }
     func acknowledge(isAdmitted: (String) throws -> Bool) throws {
+        try acknowledgePages { ids, admit in
+            for id in ids where try isAdmitted(id) { try admit(id) }
+        }
+    }
+    func acknowledge(using store: LedgerStore) throws {
+        try acknowledgePages { ids, admit in
+            // End the ledger read before mutating the archive.
+            for id in try store.committedIDs(ids) { try admit(id) }
+        }
+    }
+    private func acknowledgePages(_ visit: ([String], (String) throws -> Void) throws -> Void) throws {
         // Bounded pages avoid retaining an entire multi-million-record archive in memory.
         let read = try prepare("SELECT id FROM requests WHERE admitted=0 AND id>? ORDER BY id LIMIT 1000")
         let update = try prepare("UPDATE requests SET admitted=1 WHERE id=?")
@@ -112,7 +125,7 @@ final class RequestArchive {
             }
             guard status == SQLITE_DONE else { throw Self.failure("Pending request details could not be read") }
             guard let next = ids.last else { break }; last = next
-            for id in ids where try isAdmitted(id) {
+            try visit(ids) { id in
                 sqlite3_reset(update); bind(id, to: update, at: 1)
                 guard sqlite3_step(update) == SQLITE_DONE else { throw Self.failure("Request details could not be acknowledged") }
                 if let count = cachedCount { cachedCount = count + Int(sqlite3_changes(db)) }
@@ -462,7 +475,10 @@ extension RequestArchive {
         let files = FileManager.default
         let directory = url.deletingLastPathComponent()
         let temporary = Self.packingURL(for: url)
-        try? files.removeItem(at: temporary)
+        // Discard an interrupted working file, never a directory or its contents.
+        guard Darwin.unlink(temporary.path) == 0 || errno == ENOENT else {
+            throw Self.failure("Could not clear the request archive working file")
+        }
         let size = (try files.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value ?? .max
         let free = (try files.attributesOfFileSystem(forPath: directory.path)[.systemFreeSize] as? NSNumber)?.int64Value ?? 0
         // The rewrite holds the same rows in no more space than the original.
@@ -471,7 +487,7 @@ extension RequestArchive {
             throw Self.failure("Could not create a private request archive")
         }
         var published = false
-        defer { if !published { try? files.removeItem(at: temporary) } }
+        defer { if !published { _ = Darwin.unlink(temporary.path) } }
         try run("ATTACH DATABASE ? AS packing") { bind(temporary.path, to: $0, at: 1) }
         do {
             defer { sqlite3_exec(db, "DETACH DATABASE packing", nil, nil, nil) }
@@ -550,8 +566,8 @@ extension RequestArchive {
             guard status == SQLITE_DONE else { throw Self.failure("Older request details could not be read for packing") }
             try flush()
             try execute("""
-                CREATE INDEX packing.request_dates ON requests(admitted, date);
-                CREATE INDEX packing.request_pending ON requests(admitted,id);
+                CREATE INDEX packing.request_dates ON requests(date,id) WHERE admitted=1;
+                CREATE INDEX packing.request_pending ON requests(id) WHERE admitted=0;
                 CREATE INDEX packing.request_groups ON requests(group_key);
                 COMMIT;
                 """)
