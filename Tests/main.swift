@@ -368,6 +368,45 @@ var codexToday = minuteEntries[1]; codexToday.harness = "codex-desktop"
 let packed = UsageTimeline.compact(entries: [grokToday, codexToday], now: minuteNow)
 assert(packed.tools.map(\.tool) == [.codex, .grok])
 assert(UsageTimeline.compact(entries: [], now: minuteNow).timeline.points.isEmpty)
+// Compare compact aggregation with the general report across both 01:30s
+// on the fall-back day, including a minute boundary, ties and a daily-only tool.
+do {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = TimeZone(identifier: "America/New_York")!
+    let first = iso.date(from: "2026-11-01T05:30:00Z")!
+    let second = first.addingTimeInterval(3600)
+    let clock = second.addingTimeInterval(60)
+    func row(_ date: Date, _ tool: String?, daily: Bool = false) -> Entry {
+        var row = minuteEntries[0]
+        row.date = date; row.harness = tool
+        row.bucket = daily ? "day" : nil
+        row.tokens.cacheWrite = 7
+        return row
+    }
+    let entries = [
+        row(second, "Claude Code"), row(first, "codex"), row(first.addingTimeInterval(59), "Grok"),
+        row(first.addingTimeInterval(60), nil), row(first, "codex"), row(clock, "Claude Code"),
+        row(calendar.startOfDay(for: clock), "other", daily: true), row(clock.addingTimeInterval(1), "Grok"),
+        row(first.addingTimeInterval(-86400), "codex")
+    ]
+    let query = UsageQuery(period: 0)
+    let bounds = query.timeBounds(now: clock, calendar: calendar)
+    let selected = entries.filter { query.matches($0, catalog: [:], bounds: bounds) }
+    let usage = UsageTimeline.compact(entries: entries, now: clock, calendar: calendar)
+    func compare(_ actual: UsageTimeline, _ rows: [Entry]) {
+        let expected = UsageTimeline.build(entries: rows, query: query, now: clock, calendar: calendar)
+        assert(actual.minuteResolution && actual.dailyOnly == expected.dailyOnly)
+        assert(actual.points.map(\.date) == expected.points.map(\.date))
+        assert(actual.points.map(\.tokens) == expected.points.map(\.tokens))
+    }
+    compare(usage.timeline, selected)
+    assert(usage.tools.map(\.tool) == HistoryTool.allCases)
+    for tool in usage.tools {
+        let rows = selected.filter { HistoryTool.recorded($0) == tool.tool }
+        assert(tool.totals == rows.reduce(Tokens()) { $0 + $1.tokens })
+        compare(tool.timeline, rows)
+    }
+}
 // The compact consumer must not aggregate history on its one-second clock.
 do {
     var calendar = Calendar(identifier: .gregorian)
