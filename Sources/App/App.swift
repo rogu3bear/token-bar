@@ -181,8 +181,18 @@ import ServiceManagement
         snapshot = scanner.currentSnapshot()
         scanner.appliesRetention = LedgerRetention.applies(defaults: defaults, preview: previewRoot != nil)
         snapshot.updated = nil // Loading saved history is not a successful source scan.
+        let publication = ScanPublication()
         scanner.onSnapshot = { [weak self] result in
-            DispatchQueue.main.async { self?.publish(result) }
+            publication.offer(result, to: .main) { [weak self] partial in
+                guard let self else { return }
+                // Keep compact usage current without queuing another full report
+                // behind a slow one. The completed scan always publishes in full.
+                if self.progress != nil && self.filtering {
+                    self.snapshot = partial
+                } else {
+                    self.publish(partial)
+                }
+            }
         }
         if let referenceDate {
             startDate = Calendar.current.date(byAdding: .day, value: -29, to: referenceDate)!

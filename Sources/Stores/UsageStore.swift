@@ -1,6 +1,20 @@
 import Foundation
 import Observation
 
+/// Queue at most one partial ledger on the UI queue. The scanner keeps admitting
+/// records while the UI is busy. Final results always use the same queue directly.
+final class ScanPublication {
+    private let slot = DispatchSemaphore(value: 1)
+
+    func offer(_ snapshot: Snapshot, to queue: DispatchQueue, deliver: @escaping (Snapshot) -> Void) {
+        guard slot.wait(timeout: .now()) == .success else { return }
+        queue.async { [slot] in
+            defer { slot.signal() }
+            deliver(snapshot)
+        }
+    }
+}
+
 /// Process-owned ingestion state. Report queries and live rate ticks do not
 /// invalidate consumers that only read import status or saved usage.
 @Observable final class UsageStore {
