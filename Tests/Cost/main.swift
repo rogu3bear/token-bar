@@ -381,6 +381,24 @@ let dailyCost = CostReport.build(source: [dayCost], query: UsageQuery(), catalog
 check(dailyCost.timeline.isEmpty && dailyCost.dailyOnlyAmount.total == dailyCost.amounts.total, "A daily cost bucket cannot invent a midnight measurement")
 print("PASS: minute cost timeline reconciles and daily-only estimates remain outside the minute line")
 
+do {
+    let prior = Calendar.current.date(byAdding: .day, value: -1, to: costMinuteNow)!
+    let selected = [entry(prior, model: "unknown", effort: "low"), entry(costMinuteNow, effort: "high")]
+    let all = UsageQuery(period: 1)
+    let mixed = CostReport.build(source: selected, query: all, catalog: [:], now: costMinuteNow)
+    check(!mixed.minuteResolution && mixed.timeline.count == 2 && mixed.timeline.first?.unpricedTokens == selected[0].tokens.total,
+          "A day with only unpriced records still counts toward daily resolution")
+    let filtered = CostReport.build(source: selected, query: all, catalog: [:], effort: "high", now: costMinuteNow)
+    check(filtered.minuteResolution && filtered.timeline.count == 1 && filtered.timeline.first?.amounts.total == filtered.amounts.total,
+          "Filtering to one day of effort switches a broad selection to cumulative minutes")
+    let custom = UsageQuery(period: 4, start: prior, end: prior)
+    check(CostReport.build(source: [], query: custom, catalog: [:], now: costMinuteNow).minuteResolution,
+          "An empty custom day ends at exclusive midnight and still uses minutes")
+    check(!CostReport.build(source: [], query: all, catalog: [:], now: costMinuteNow).minuteResolution,
+          "An empty all-time selection stays daily")
+}
+print("PASS: cost resolution follows filtered days, unpriced records and empty selection bounds")
+
 let emptySelection = CostReport.build(source: rows, query: UsageQuery(period: 1, model: "no-matching-model"), catalog: [:], now: now)
 check(emptySelection.calculatedAt == now && emptySelection.coverage == nil && !emptySelection.hasPricedRecords, "Empty selection has no coverage denominator or estimate")
 check(emptySelection.availabilityMessage.contains("No usage matches"), "Empty selection is explicit")
