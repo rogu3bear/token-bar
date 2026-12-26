@@ -255,6 +255,9 @@ final class UsageScanner {
     var requestArchive: RequestArchive?
     var onAdmitted: ((Entry) -> Void)?
     var onSnapshot: ((Snapshot) -> Void)?
+    // A responsive UI can retain each partial until the next admission forces
+    // a copy of the entry array. Limit the inline storage shared this way.
+    var partialSnapshotEntryLimit = (32 * 1024 * 1024) / MemoryLayout<Entry>.stride
     private var lastPublication = Date.distantPast
     func currentSnapshot(now: Date = Date()) -> Snapshot {
         Snapshot(contentID: ledger.reportRevision, entries: ledger.entries, quotas: Array(ledger.quotas.values), account: ledger.lastAccount,
@@ -537,10 +540,11 @@ final class UsageScanner {
         onAdmitted?(entry)
         let boundary = Calendar.current.startOfDay(for: ledger.started)
         if date < boundary { admitHistorical(entry) } else { ledger.entries.append(entry) }
+        guard let onSnapshot, ledger.entries.count <= partialSnapshotEntryLimit else { return }
         let now = Date()
-        if onSnapshot != nil && now.timeIntervalSince(lastPublication) >= 0.5 {
+        if now.timeIntervalSince(lastPublication) >= 0.5 {
             lastPublication = now
-            onSnapshot?(currentSnapshot(now: now))
+            onSnapshot(currentSnapshot(now: now))
         }
     }
     func checkScanBudget() throws {

@@ -122,9 +122,12 @@ The surrounding pipeline preserves these responsibilities:
    left pending by an interruption stays invisible without a committed ID.
    Archive admitted-row counts update only on successful admissions and invalidate
    after rollback or another connection's committed change.
-4. **Reports derive from admitted usage.** Publish saved results before scanning,
-   intermediate admissions at most twice per second and a final result before
-   cost/catalog work. Background reports coalesce work and publish only the current
+4. **Reports derive from admitted usage.** Publish saved results before scanning
+   and a final result before cost/catalog work. Publish intermediate admissions at
+   most twice per second while the entry count times the Swift entry stride is
+   at most 32 MiB. Above that threshold, keep the last result visible and continue
+   file and tool progress without sharing the changing array with the UI.
+   Background reports coalesce work and publish only the current
    shared History/Cost query generation. A completed current report can publish
    while newer usage queues. The private report index binds to the ledger content
    UUID; append extends it and enrichment/replacement rebuilds it. Pricing-only
