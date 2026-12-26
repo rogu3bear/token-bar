@@ -473,6 +473,30 @@ resumed.consume(event(123, 17, lastInput: 123, lastOutput: 17), session: "stream
 assert(duringAdmission?.entries.last?.session == "streamed", "Publish admitted data before the complete scan returns")
 print("PASS: minute grouping, cumulative points, future exclusion, daily-only disclosure, exact archive expansion, cached snapshot and progressive admission")
 
+do {
+    let publication = ScanPublication()
+    let ui = DispatchQueue(label: "synthetic.scan.publication")
+    let gate = DispatchSemaphore(value: 0)
+    final class Receiver {
+        var files: [Int] = []
+        func receive(_ snapshot: Snapshot) { files.append(snapshot.files) }
+    }
+    let receiver = Receiver()
+    ui.async { gate.wait() }
+    for file in 1...15 {
+        publication.offer(Snapshot(files: file), to: ui, deliver: receiver.receive)
+    }
+    // Completion goes directly to the same serial queue even when a partial is pending.
+    ui.async { receiver.receive(Snapshot(files: 16)) }
+    gate.signal()
+    ui.sync {}
+    assert(receiver.files == [1, 16], "One pending partial precedes the final result, with no stale replay")
+    publication.offer(Snapshot(files: 17), to: ui, deliver: receiver.receive)
+    ui.sync {}
+    assert(receiver.files == [1, 16, 17], "Progress resumes after the consumer catches up")
+}
+print("PASS: blocked scan publication stays bounded, delivers completion in order and resumes")
+
 resumed.loadError = "Synthetic unavailable index"
 let unavailableScan = resumed.scan()
 assert(unavailableScan.entries.count == resumed.ledger.entries.count && unavailableScan.error != nil,

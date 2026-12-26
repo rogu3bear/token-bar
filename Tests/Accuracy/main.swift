@@ -34,6 +34,17 @@ if CommandLine.arguments.count == 4 && CommandLine.arguments[1] == "--crash-usag
     _exit(8)
 }
 
+if CommandLine.arguments.count == 3 && CommandLine.arguments[1] == "--crash-scan" {
+    let state = URL(fileURLWithPath: CommandLine.arguments[2])
+    let scanner = UsageScanner(home: state.deletingLastPathComponent(), stateURL: state)
+    scanner.readAccount = false
+    scanner.scanBatchLimit = 4
+    scanner.ledger.started = Date(timeIntervalSince1970: 2_000_000_000)
+    scanner.checkpointWillRun = { if $0 == .acknowledge { kill(getpid(), SIGKILL) } }
+    _ = scanner.scan(historical: true)
+    _exit(9)
+}
+
 let root = FileManager.default.temporaryDirectory.appendingPathComponent("TokenBar-accuracy-tests-" + UUID().uuidString)
 try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
 defer { try? FileManager.default.removeItem(at: root) }
@@ -134,6 +145,20 @@ do {
     try store.importAccepted(from: recovered, groups: [CostRecovery.groupKey(importedEntry)], accounts: [:])
     // Existing identities conflict with this synthetic group's replacement, so it is excluded.
     value = try store.count; check(value == 10_005, "Excluded recovery groups do not alter the cached total")
+    let interrupted = try RequestArchive(url: root.appendingPathComponent("count-import-held.sqlite"))
+    var started = false
+    let limited = ScanBudget(available: { started ? ScanBudget.reserve : UInt64.max }, footprint: { 0 }, memoryLimit: 100)
+    do {
+        try interrupted.importAccepted(from: recovered, groups: [CostRecovery.groupKey(importedEntry)], accounts: [:], budget: limited) {
+            started = true
+        }
+        preconditionFailure("Cost recovery should pause before committing")
+    } catch { check(error.localizedDescription.contains("5 GB"), "Surface the cost recovery hold") }
+    value = try interrupted.count
+    check(started && value == 0, "Low space rolls back the active recovery transaction")
+    try interrupted.importAccepted(from: recovered, groups: [CostRecovery.groupKey(importedEntry)], accounts: [:])
+    value = try interrupted.count
+    check(value == 1, "Recovery retries without duplicating the interrupted row")
     let destination = try RequestArchive(url: root.appendingPathComponent("count-import-destination.sqlite"))
     value = try destination.count; check(value == 0, "An empty archive has a measured zero baseline")
     try destination.importAccepted(from: recovered, groups: [CostRecovery.groupKey(importedEntry)], accounts: [:])
@@ -415,6 +440,19 @@ do {
         check(rolledBack == 0 && owner.archiveAckPending && owner.persistenceCount == 1,
               "A later failure rolls back earlier pages without losing the committed ledger")
         archiveSQL("DROP TRIGGER fail_late")
+        // Observe the writer's own uncommitted first page. A capacity hold
+        // must undo it without rewriting the already durable ledger.
+        var heldAfter = 0
+        owner.scanBudget = ScanBudget(available: {
+            heldAfter = try archive.count
+            return heldAfter == 0 ? UInt64.max : ScanBudget.reserve
+        }, footprint: { 0 }, memoryLimit: 100)
+        do { try owner.finishArchiveAcknowledgement(); preconditionFailure("Expected low disk on page two") }
+        catch { check(error.localizedDescription.contains("5 GB"), "Report the disk hold") }
+        let afterHold = try archive.count
+        check(heldAfter == 1000 && afterHold == 0 && owner.archiveAckPending && owner.persistenceCount == 1,
+              "Disk pressure rolls back every page and leaves the durable IDs ready for retry")
+        owner.scanBudget = nil
         try archive.begin()
         let pending = Set((0..<1100).map { checkpointAdmit(owner, "pending-\($0)") })
         try archive.commit()
@@ -456,6 +494,101 @@ for when in ["before", "after"] {
           "Process kill restores totals, cursor and ID together and acknowledges only committed detail")
 }
 print("PASS: SIGKILL before COMMIT and after COMMIT before archive acknowledgement")
+
+// Kill a real history scan after the first durable prefix, before archive acknowledgement.
+do {
+    let home = root.appendingPathComponent("scan-interruption")
+    let directory = home.appendingPathComponent("sessions")
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    let log = directory.appendingPathComponent("synthetic.jsonl")
+    let state = home.appendingPathComponent("ledger.json")
+    func usage(_ n: Int) throws -> Data {
+        let total = tokens1.mapValues { ($0 as! Int) * n }
+        return try record("event_msg", ["type": "token_count", "info": ["total_token_usage": total, "last_token_usage": tokens1]])
+    }
+    var bytes = Data()
+    for n in 1...4 { bytes += try usage(n) }
+    let prefix = bytes.count
+    for n in 5...11 { bytes += try usage(n) }
+    try bytes.write(to: log)
+    let child = Process()
+    child.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
+    child.arguments = ["--crash-scan", state.path]
+    try child.run()
+    child.waitUntilExit()
+    check(child.terminationReason == .uncaughtSignal && child.terminationStatus == SIGKILL, "Interrupted after a real scan checkpoint")
+    let owner = UsageScanner(home: home, stateURL: state)
+    owner.readAccount = false
+    owner.scanBatchLimit = 4
+    let visible = try owner.requestArchive!.count
+    check(owner.loadError == nil && visible == 4 && owner.ledger.historyImportedAt == nil &&
+          owner.ledger.historyCursors?["sessions/synthetic.jsonl"]?.offset == UInt64(prefix),
+          "Only a validated prefix survives and the interrupted history is not marked complete")
+    let resumed = owner.scan(historical: true)
+    check(resumed.error == nil && owner.lastWork.codexBytes == bytes.count - prefix &&
+          resumed.entries.reduce(0) { $0 + $1.tokens.total } == 11 * 110, "Resume reads only the remaining tail")
+    let append = try usage(12)
+    let handle = try FileHandle(forWritingTo: log)
+    try handle.seekToEnd()
+    try handle.write(contentsOf: append)
+    try handle.close()
+    let updated = owner.scan(historical: true, changedPaths: [log])
+    let count = try owner.requestArchive!.count
+    check(updated.error == nil && owner.lastWork.codexBytes == append.count && count == 12 &&
+          updated.entries.reduce(0) { $0 + $1.tokens.total } == 12 * 110, "A tiny append is admitted exactly once")
+    let repeated = owner.scan(historical: true)
+    check(repeated.error == nil && owner.lastWork.codexBytes == 0 &&
+          repeated.entries == updated.entries, "Settled windows do not replay")
+}
+print("PASS: SIGKILL during history scan, exact prefix recovery, tiny append and idle rescan")
+
+do {
+    let state = root.appendingPathComponent("unopened.json")
+    let hold = ScanBudget(available: { ScanBudget.reserve }, footprint: { 0 }, memoryLimit: 100)
+    let paused = UsageScanner(home: root, stateURL: state, scanBudget: hold)
+    check(paused.loadError != nil && !FileManager.default.fileExists(atPath: LedgerStore.url(for: state).path)
+          && !FileManager.default.fileExists(atPath: paused.requestArchiveURL.path), "Low space prevents opening a writer")
+    let local = ScanBudget.local(root)
+    check(try! local.footprint() > 0 && local.available() > 0, "Read local capacity and process footprint")
+}
+
+// Simulate pressure just after a committed window. No real volume is filled.
+for resource in ["memory", "disk"] {
+    let home = root.appendingPathComponent("scan-hold-" + resource)
+    let directory = home.appendingPathComponent("sessions")
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    let state = home.appendingPathComponent("ledger.json")
+    let log = directory.appendingPathComponent("synthetic.jsonl")
+    var data = Data()
+    for n in 1...9 {
+        let total = tokens1.mapValues { ($0 as! Int) * n }
+        data += try record("event_msg", ["type": "token_count", "info": ["total_token_usage": total, "last_token_usage": tokens1]])
+    }
+    try data.write(to: log)
+    do {
+        let owner = UsageScanner(home: home, stateURL: state)
+        owner.readAccount = false
+        owner.scanBatchLimit = 4
+        owner.ledger.started = Date(timeIntervalSince1970: 2_000_000_000)
+        var pressure = false
+        owner.checkpointWillRun = { if $0 == .acknowledge { pressure = true } }
+        owner.scanBudget = ScanBudget(available: { pressure && resource == "disk" ? ScanBudget.reserve : UInt64.max },
+            footprint: { pressure && resource == "memory" ? 100 : 0 }, memoryLimit: 100)
+        let held = owner.scan(historical: true)
+        let visible = try owner.requestArchive!.count
+        check(held.error != nil && owner.persistenceCount == 1 && visible == 0 && owner.archiveAckPending,
+              "Resource pressure before acknowledgement leaves the durable prefix pending")
+    }
+    let reopened = UsageScanner(home: home, stateURL: state)
+    reopened.readAccount = false
+    let recovered = try reopened.requestArchive!.count
+    check(recovered == 4, "Startup acknowledges exactly the durable prefix before resuming")
+    let result = reopened.scan(historical: true)
+    let visible = try reopened.requestArchive!.count
+    check(result.error == nil && visible == 9 && result.entries.reduce(0) { $0 + $1.tokens.total } == 990,
+          "Resource pause resumes exactly once after restart")
+}
+print("PASS: disk and memory limits preserve committed history and resume at the next request")
 
 // Measure actual SQLite WAL frame bytes for a metadata-only source read and
 // one admission. Start each fixture from the same kind of legacy snapshot.

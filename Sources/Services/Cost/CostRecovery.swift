@@ -84,17 +84,19 @@ extension UsageScanner {
         if let loadError { throw NSError(domain: "TokenBar", code: 1, userInfo: [NSLocalizedDescriptionKey: loadError]) }
         // Recovery must not bypass an unsettled durable usage checkpoint.
         try saveIfNeeded(force: true)
+        try scanBudget?.check()
         let workspace = try CostRecoveryWorkspace(stateURL: stateURL)
         defer { workspace.finish() }
         let rebuiltState = try workspace.prepare()
         var rebuiltCursors: [String: Cursor] = [:]
         var rebuiltArchive: RequestArchive?
         var rebuiltClaudeCounters: [String: Tokens] = [:]
-        var rebuilt: Snapshot = {
-            let scratch = UsageScanner(home: home, stateURL: rebuiltState, grokHome: grokHome, claudeHome: claudeHome, openCodeHome: openCodeHome)
+        var rebuilt: Snapshot = try {
+            let scratch = UsageScanner(home: home, stateURL: rebuiltState, grokHome: grokHome, claudeHome: claudeHome, openCodeHome: openCodeHome, scanBudget: scanBudget)
             scratch.ledger.started = ledger.started
             scratch.rebuilding = true
             let result = scratch.scan(historical: true, otherTools: { phase?("Checking other tool cost details") }, progress: progress)
+            if let error = scratch.loadError { throw RequestArchive.failure(error) }
             rebuiltClaudeCounters = scratch.ledger.claudeCounters ?? [:]
             rebuiltCursors = scratch.ledger.cursors
             rebuiltArchive = scratch.requestArchive
@@ -111,9 +113,10 @@ extension UsageScanner {
             let emptyHome = isolated.appendingPathComponent("no-codex-source")
             try FileManager.default.createDirectory(at: emptyHome.appendingPathComponent("sessions"), withIntermediateDirectories: true)
             let scratch = UsageScanner(home: emptyHome, stateURL: isolatedState,
-                grokHome: grokHome, claudeHome: claudeHome)
+                grokHome: grokHome, claudeHome: claudeHome, scanBudget: scanBudget)
             scratch.ledger.started = ledger.started; scratch.rebuilding = true
             let providers = scratch.scan(historical: true, progress: progress)
+            if let error = scratch.loadError { throw RequestArchive.failure(error) }
             let identifiedConflictsOnly = !scratch.costRecoveryExcludedSessions.isEmpty &&
                 (scratch.ledger.sourceErrors ?? [:]).allSatisfy { key, value in
                     key == "Claude" && value.components(separatedBy: "\n").allSatisfy {
@@ -130,6 +133,7 @@ extension UsageScanner {
         guard rebuilt.error == nil || partialRecovery else {
             throw NSError(domain: "TokenBar", code: 2, userInfo: [NSLocalizedDescriptionKey: "Cost detail recovery could not read all source records. Original history is unchanged. " + (rebuilt.error ?? "")])
         }
+        try scanBudget?.check()
         phase?("Matching cost details to saved usage")
         let candidates = rebuilt.entries.filter { !excludedSessions.contains(($0.provider ?? "unknown") + "|" + $0.session) }
         let recovered = CostRecovery.reconcile(original: ledger.entries, reconstructed: candidates,
@@ -180,6 +184,7 @@ extension UsageScanner {
         func preserveRollback() throws {
             guard let ledgerStore else { throw RequestArchive.failure("The usage database is unavailable") }
             let backup = stateURL.deletingLastPathComponent().appendingPathComponent("ledger-before-cost-" + UUID().uuidString + ".sqlite")
+            try scanBudget?.checkCopy(of: LedgerStore.url(for: stateURL))
             try ledgerStore.backup(to: backup)
             rollback = backup
         }
@@ -190,7 +195,7 @@ extension UsageScanner {
         var archiveChanged = false
         if let rebuiltArchive, let requestArchive {
             let accounts = Dictionary(next.entries.compactMap { e in e.account.map { (CostRecovery.groupKey(e), $0) } }, uniquingKeysWith: { a, _ in a })
-            let excluded = try requestArchive.importAccepted(from: rebuiltArchive, groups: recovered.acceptedKeys, accounts: accounts) {
+            let excluded = try requestArchive.importAccepted(from: rebuiltArchive, groups: recovered.acceptedKeys, accounts: accounts, budget: scanBudget) {
                 if !contentChanged { try preserveRollback() }
                 archiveChanged = true
             }

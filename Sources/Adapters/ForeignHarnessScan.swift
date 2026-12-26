@@ -21,6 +21,7 @@ extension UsageScanner {
         for (index, transcript) in transcripts.enumerated() {
             defer { progress?(index + 1, transcripts.count) }
             do {
+                if index.isMultiple(of: 128) { try checkScanBudget() }
                 let stamp = try ClaudeFileCheck.read(transcript)
                 let key = (historical ? "history:" : "current:") + String(ledger.started.timeIntervalSince1970) + ":" + transcript.path
                 if !rebuilding, ledger.claudeFileChecks?[key] == stamp { continue }
@@ -48,7 +49,9 @@ extension UsageScanner {
                     ledger.claudeCursors?[key] = cursor
                     markMetadataDirty()
                 }
+                try checkpointScanIfNeeded()
             } catch {
+                if loadError != nil { return admitted }
                 errors.append("A Claude Code transcript could not be read: \(error.localizedDescription)")
             }
         }
@@ -114,9 +117,25 @@ extension UsageScanner {
                 pending.subtract(checked)
                 pending.formUnion(page.pending)
             }
+            func installCursor() {
+                if ledger.openCodeCursors?[key] != cursor || ledger.openCodePending?[key] != pending {
+                    if ledger.openCodeCursors == nil { ledger.openCodeCursors = [:] }
+                    if ledger.openCodePending == nil { ledger.openCodePending = [:] }
+                    ledger.openCodeCursors?[key] = cursor
+                    ledger.openCodePending?[key] = pending
+                    markMetadataDirty()
+                }
+            }
+            func checkpointPage() throws {
+                try checkScanBudget()
+                guard (ledger.eventIDs?.count ?? 0) >= scanBatchLimit else { return }
+                installCursor()
+                try checkpointScanIfNeeded()
+            }
             for start in stride(from: 0, to: previousPending.count, by: 512) {
                 let ids = Array(previousPending[start..<min(start + 512, previousPending.count)])
                 try autoreleasepool { accept(try reader.page(ids: ids), checked: ids) }
+                try checkpointPage()
             }
             while true {
                 let page = try autoreleasepool {
@@ -126,15 +145,10 @@ extension UsageScanner {
                 }
                 guard loadError == nil else { openCodeReader = nil; return admitted }
                 if var next = page.watermark { next.inode = inode; cursor = next }
+                try checkpointPage()
                 if page.rows < 512 { break }
             }
-            if ledger.openCodeCursors?[key] != cursor || ledger.openCodePending?[key] != pending {
-                if ledger.openCodeCursors == nil { ledger.openCodeCursors = [:] }
-                if ledger.openCodePending == nil { ledger.openCodePending = [:] }
-                ledger.openCodeCursors?[key] = cursor
-                ledger.openCodePending?[key] = pending
-                markMetadataDirty()
-            }
+            installCursor()
             progress?(lastWork.openCodeRows, lastWork.openCodeRows)
         } catch {
             openCodeReader = nil

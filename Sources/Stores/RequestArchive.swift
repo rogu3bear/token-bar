@@ -103,13 +103,17 @@ final class RequestArchive {
             for id in ids where try isAdmitted(id) { try admit(id) }
         }
     }
-    func acknowledge(using store: LedgerStore) throws {
-        try acknowledgePages { ids, admit in
+    func acknowledge(using store: LedgerStore, budget: ScanBudget? = nil) throws {
+        try acknowledgePages(budget: budget) { ids, admit in
             // End the ledger read before mutating the archive.
             for id in try store.committedIDs(ids) { try admit(id) }
         }
     }
-    private func acknowledgePages(_ visit: ([String], (String) throws -> Void) throws -> Void) throws {
+    private func acknowledgePages(budget: ScanBudget? = nil,
+                                  _ visit: ([String], (String) throws -> Void) throws -> Void) throws {
+        // Startup may have just recovered an older rollback journal. Recheck
+        // before taking the writer and keep all pages in one transaction.
+        try budget?.check()
         // Bounded pages avoid retaining an entire multi-million-record archive in memory.
         let read = try prepare("SELECT id FROM requests WHERE admitted=0 AND id>? ORDER BY id LIMIT 1000")
         let update = try prepare("UPDATE requests SET admitted=1 WHERE id=?")
@@ -125,12 +129,14 @@ final class RequestArchive {
             }
             guard status == SQLITE_DONE else { throw Self.failure("Pending request details could not be read") }
             guard let next = ids.last else { break }; last = next
+            try budget?.check()
             try visit(ids) { id in
                 sqlite3_reset(update); bind(id, to: update, at: 1)
                 guard sqlite3_step(update) == SQLITE_DONE else { throw Self.failure("Request details could not be acknowledged") }
                 if let count = cachedCount { cachedCount = count + Int(sqlite3_changes(db)) }
             }
         }
+        try budget?.check()
         try commit(); completed = true
     }
     func forEach(start: Date = .distantPast, end: Date = .distantFuture, group: String? = nil, _ visit: (Entry) throws -> Void) throws {
@@ -192,7 +198,15 @@ final class RequestArchive {
     }
     @discardableResult
     func importAccepted(from source: RequestArchive, groups: Set<String>, accounts: [String: Account],
-                        beforeChange: (() throws -> Void)? = nil) throws -> Int {
+                        budget: ScanBudget? = nil, beforeChange: (() throws -> Void)? = nil) throws -> Int {
+        try budget?.check()
+        // Keep one atomic import, including enrichment of packed rows, but
+        // recheck the process and disk during each potentially long pass.
+        var visited = 0
+        func visitRow() throws {
+            visited += 1
+            if visited % 1000 == 0 { try budget?.check() }
+        }
         var allowed = groups
         let existing = try prepare("SELECT id,group_key,payload FROM requests WHERE admitted=1")
         let lookup = try source.prepare("SELECT payload FROM requests WHERE id=? AND group_key=? AND admitted=1")
@@ -233,6 +247,7 @@ final class RequestArchive {
             return try canonical.encode(old) == canonical.encode(normalized)
         }
         func compareExisting(_ id: String, _ group: String, _ old: () throws -> Entry) throws {
+            try visitRow()
             guard allowed.contains(group) else { return }
             sqlite3_reset(lookup); source.bind(id, to: lookup, at: 1); source.bind(group, to: lookup, at: 2)
             let found = sqlite3_step(lookup)
@@ -243,8 +258,10 @@ final class RequestArchive {
         }
         var status = sqlite3_step(existing)
         while status == SQLITE_ROW {
-            try compareExisting(String(cString: sqlite3_column_text(existing, 0)), String(cString: sqlite3_column_text(existing, 1))) {
-                try entry(existing, column: 2)
+            try autoreleasepool {
+                try compareExisting(String(cString: sqlite3_column_text(existing, 0)), String(cString: sqlite3_column_text(existing, 1))) {
+                    try entry(existing, column: 2)
+                }
             }
             status = sqlite3_step(existing)
         }
@@ -256,17 +273,20 @@ final class RequestArchive {
         sqlite3_reset(lookup)
         // Also reject incoming IDs retained under another, possibly unaccepted group.
         try source.forEach { fresh in
+            try visitRow()
             let group = CostRecovery.groupKey(fresh)
             guard allowed.contains(group), let id = fresh.recordID, let old = try retained(id) else { return }
             if old.group != group { allowed.remove(group) }
             else if try !compatible(old.entry, fresh, group: group) { allowed.remove(group) }
         }
+        try budget?.check()
         try begin(); var completed = false
         defer { if !completed { rollback() } }
         let enrich = try prepare("UPDATE requests SET payload=? WHERE id=? AND admitted=1")
         defer { sqlite3_finalize(enrich) }
         var changed = false
         try source.forEach { value in
+            try visitRow()
             let key = CostRecovery.groupKey(value)
             guard allowed.contains(key) else { return }
             var recovered = value; recovered.account = accounts[key]
@@ -286,6 +306,7 @@ final class RequestArchive {
             bind(recovered.recordID!, to: enrich, at: 2)
             guard sqlite3_step(enrich) == SQLITE_DONE else { throw Self.failure("Recovered request metadata could not be saved") }
         }
+        try budget?.check()
         try commit(); completed = true
         return groups.count - allowed.count
     }
@@ -470,7 +491,7 @@ extension RequestArchive {
     /// packed, prove both files hold the same rows, then replace it atomically.
     /// Any failure leaves the original archive in place. Readers holding the
     /// original file finish on it. Called only by the scanner's serial owner.
-    func pack(before cutoff: Date) throws {
+    func pack(before cutoff: Date, budget: ScanBudget? = nil) throws {
         guard !inTransaction else { throw Self.failure("Request details are busy; packing waits for the next pass") }
         let files = FileManager.default
         let directory = url.deletingLastPathComponent()
@@ -493,7 +514,7 @@ extension RequestArchive {
             defer { sqlite3_exec(db, "DETACH DATABASE packing", nil, nil, nil) }
             // Nothing reads the new file until it is verified and synchronized.
             try execute("PRAGMA packing.journal_mode=OFF; PRAGMA packing.synchronous=OFF")
-            try writePacked(before: cutoff.timeIntervalSince1970)
+            try writePacked(before: cutoff.timeIntervalSince1970, budget: budget)
         }
         do {
             let copy = try RequestArchive(url: temporary, readOnly: true)
@@ -518,7 +539,7 @@ extension RequestArchive {
     }
     static func packingURL(for url: URL) -> URL { url.appendingPathExtension("packing") }
 
-    private func writePacked(before cutoff: Double) throws {
+    private func writePacked(before cutoff: Double, budget: ScanBudget?) throws {
         try execute("""
             BEGIN;
             CREATE TABLE packing.requests (id TEXT PRIMARY KEY, group_key TEXT NOT NULL, date REAL NOT NULL, payload BLOB NOT NULL, admitted INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
@@ -541,6 +562,7 @@ extension RequestArchive {
             var rows: [StoredRequest] = []
             func flush() throws {
                 guard let first = rows.first, let last = rows.last else { return }
+                try budget?.check()
                 let payload = try PackedRows.encode(rows.map(\.fields))
                 try run("INSERT INTO packing.request_packs(first,last,count,payload) VALUES(?,?,?,?)") {
                     sqlite3_bind_double($0, 1, first.date); sqlite3_bind_double($0, 2, last.date)

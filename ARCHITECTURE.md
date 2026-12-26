@@ -112,6 +112,14 @@ The surrounding pipeline preserves these responsibilities:
    leaves its whole batch pending. If archive acknowledgement fails after commit,
    retry it without another ledger write, including on restart. Normal termination
    drains the scanner queue and forces a commit inside the ordinary 10-minute interval.
+   Large scans make an exception to the ordinary save interval. Codex validates
+   windows of up to 4,096 selected records or 4 MiB plus one line. A rewind
+   checks the final session before processing a copied parent prefix. A saved
+   partial rewind preserves the discontinuity across restart. At 8,192 pending
+   IDs, commit at the next validated window, completed Claude or Grok file, or
+   OpenCode page. A single large provider file can exceed the ID threshold.
+   Pending request transactions roll independently at 8,192 records. A row
+   left pending by an interruption stays invisible without a committed ID.
    Archive admitted-row counts update only on successful admissions and invalidate
    after rollback or another connection's committed change.
 4. **Reports derive from admitted usage.** Publish saved results before scanning,
@@ -434,7 +442,12 @@ replaying every transcript.
   old rows are a quarter of the unpacked ones (and at least 20,000), which bounds
   rewrite cost. Event identities are never removed: they prevent double counting.
   Each older request therefore still costs a small packed remainder.
-  The first pass raises the ledger format to version 2, which older builds refuse
+  The installed scanner checks free space and process footprint before opening
+  the store and at batch boundaries. It pauses at 5 GB free or a quarter of
+  physical memory (up to 4 GiB), and checks additional space for copies.
+  These are cooperative thresholds. One record, a provider file, a database
+  operation or concurrent work can exceed them. Reopen after relieving pressure
+  to retry from the last durable cursor. The first packing pass raises the ledger format to version 2, which older builds refuse
   to open. Returning to one needs a restore set copied before that pass.
 - SQLite uses WAL with full synchronization. A process crash before commit can
   leave pending archive rows and uncommitted usage to replay from readable logs.
