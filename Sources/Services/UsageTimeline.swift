@@ -18,12 +18,15 @@ struct UsageTimeline {
             let date = minute ? calendar.dateInterval(of: .minute, for: entry.date)!.start : calendar.startOfDay(for: entry.date)
             buckets[date] = (buckets[date] ?? Tokens()) + entry.tokens
         }
+        result.points = points(in: buckets, cumulative: minute)
+        return result
+    }
+    private static func points(in buckets: [Date: Tokens], cumulative minute: Bool) -> [DailyUsage] {
         var cumulative = Tokens()
-        result.points = buckets.keys.sorted().map { date in
+        return buckets.keys.sorted().map { date in
             cumulative = cumulative + buckets[date]!
             return DailyUsage(date: date, tokens: minute ? cumulative : buckets[date]!)
         }
-        return result
     }
     /// Extend cumulative recorded totals across the viewport, without adding ledger events.
     func plotPoints(in domain: ClosedRange<Date>) -> [DailyUsage] {
@@ -46,16 +49,63 @@ struct UsageTimeline {
     }
     /// Today’s recorded usage for the compact popover. Empty when nothing was admitted today.
     static func compact(entries: [Entry], now: Date, calendar: Calendar = .current) -> CompactUsage {
-        let query = UsageQuery(period: 0)
-        let bounds = query.timeBounds(now: now, calendar: calendar)
-        let selected = entries.filter { query.matches($0, catalog: [:], bounds: bounds) }
-        let timeline = build(entries: selected, query: query, now: now, calendar: calendar)
-        let tools = HistoryTool.allCases.compactMap { tool -> ToolUsageTimeline? in
-            let subset = selected.filter { HistoryTool.recorded($0) == tool }
-            guard !subset.isEmpty else { return nil }
-            return ToolUsageTimeline(tool: tool, totals: subset.reduce(Tokens()) { $0 + $1.tokens }, timeline: build(entries: subset, query: query, now: now, calendar: calendar))
+        prepareCompact(entries: entries, now: now, calendar: calendar).usage
+    }
+
+    private struct MinuteBuckets {
+        var minutes: [Date: Tokens] = [:]
+        var dailyOnly = Tokens()
+
+        mutating func add(_ tokens: Tokens, at minute: Date?) {
+            if let minute { minutes[minute] = (minutes[minute] ?? Tokens()) + tokens }
+            else { dailyOnly = dailyOnly + tokens }
         }
-        return CompactUsage(timeline: timeline, tools: tools)
+
+        var timeline: UsageTimeline {
+            UsageTimeline(points: UsageTimeline.points(in: minutes, cumulative: true),
+                          minuteResolution: true, dailyOnly: dailyOnly)
+        }
+    }
+
+    private struct ToolBuckets {
+        var totals = Tokens()
+        var buckets = MinuteBuckets()
+
+        mutating func add(_ tokens: Tokens, at minute: Date?) {
+            totals = totals + tokens
+            buckets.add(tokens, at: minute)
+        }
+    }
+
+    /// Today always uses minutes. Share each timestamp lookup across the combined
+    /// and per-tool charts, keeping undated daily totals out of the plotted points.
+    fileprivate static func prepareCompact(entries: [Entry], now: Date, calendar: Calendar)
+        -> (usage: CompactUsage, validUntil: Date) {
+        let today = calendar.startOfDay(for: now)
+        var deadline = calendar.date(byAdding: .day, value: 1, to: today)!
+        var combined = MinuteBuckets()
+        var tools: [HistoryTool: ToolBuckets] = [:]
+        var interval: DateInterval?
+        for entry in entries where entry.date >= today {
+            if entry.date > now { deadline = min(deadline, entry.date); continue }
+            let minute: Date?
+            if entry.bucket == "day" {
+                minute = nil
+            } else if let interval, entry.date >= interval.start && entry.date < interval.end {
+                minute = interval.start
+            } else {
+                interval = calendar.dateInterval(of: .minute, for: entry.date)
+                minute = interval!.start
+            }
+            combined.add(entry.tokens, at: minute)
+            let tool = HistoryTool.recorded(entry)
+            tools[tool, default: ToolBuckets()].add(entry.tokens, at: minute)
+        }
+        let timelines = HistoryTool.allCases.compactMap { tool -> ToolUsageTimeline? in
+            guard let value = tools[tool] else { return nil }
+            return ToolUsageTimeline(tool: tool, totals: value.totals, timeline: value.buckets.timeline)
+        }
+        return (CompactUsage(timeline: combined.timeline, tools: timelines), deadline)
     }
 }
 
@@ -85,12 +135,10 @@ struct CompactUsageCache {
                 lastNow.map({ now < $0 }) != false || now >= validUntil else { return nil }
         self.revision = revision
         self.calendar = calendar
-        let tomorrow = calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: now))!
-        validUntil = entries.reduce(tomorrow) { deadline, entry in
-            entry.date > now ? min(deadline, entry.date) : deadline
-        }
+        let result = UsageTimeline.prepareCompact(entries: entries, now: now, calendar: calendar)
+        validUntil = result.validUntil
         rebuildCount += 1
-        return UsageTimeline.compact(entries: entries, now: now, calendar: calendar)
+        return result.usage
     }
 }
 
