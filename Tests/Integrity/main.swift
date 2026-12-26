@@ -1,6 +1,7 @@
 import SQLite3
 import Foundation
 import SwiftUI
+import CryptoKit
 
 func check(_ condition: @autoclosure () -> Bool, _ message: String) { precondition(condition(), message) }
 
@@ -12,6 +13,12 @@ check(EventIdentity.hash("a") == EventIdentity.hash(Data("a".utf8)),
       "Text and data hash the same bytes")
 check(EventIdentity.hash("a") != EventIdentity.hash("b"),
       "Distinct events stay distinct")
+check(EventIdentity.hash(Data()) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "Empty input retains the known SHA-256 digest")
+for data in [Data("codex|session-π|initial".utf8), Data(0...255), Data(repeating: 0, count: 4096)] {
+    let savedID = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    check(EventIdentity.hash(data) == savedID, "Existing checkpoints and usage identities remain byte-for-byte compatible")
+}
 print("PASS: event identity is one lowercase SHA-256 hex face")
 
 let good = String(repeating: "a", count: 64)
