@@ -475,7 +475,10 @@ extension RequestArchive {
         let files = FileManager.default
         let directory = url.deletingLastPathComponent()
         let temporary = Self.packingURL(for: url)
-        try? files.removeItem(at: temporary)
+        // Discard an interrupted working file, never a directory or its contents.
+        guard Darwin.unlink(temporary.path) == 0 || errno == ENOENT else {
+            throw Self.failure("Could not clear the request archive working file")
+        }
         let size = (try files.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value ?? .max
         let free = (try files.attributesOfFileSystem(forPath: directory.path)[.systemFreeSize] as? NSNumber)?.int64Value ?? 0
         // The rewrite holds the same rows in no more space than the original.
@@ -484,7 +487,7 @@ extension RequestArchive {
             throw Self.failure("Could not create a private request archive")
         }
         var published = false
-        defer { if !published { try? files.removeItem(at: temporary) } }
+        defer { if !published { _ = Darwin.unlink(temporary.path) } }
         try run("ATTACH DATABASE ? AS packing") { bind(temporary.path, to: $0, at: 1) }
         do {
             defer { sqlite3_exec(db, "DETACH DATABASE packing", nil, nil, nil) }

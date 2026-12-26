@@ -431,6 +431,18 @@ do {
     for index in total..<total + 40 { admit(scanner, sample(index, daysAgo: 45 + Double(index % 9))) }
     try scanner.saveIfNeeded(force: true)
     let delayed = try shown(scanner), delayedDigest = try scanner.requestArchive!.contentDigest()
+    let working = RequestArchive.packingURL(for: scanner.requestArchiveURL)
+    try files.createDirectory(at: working, withIntermediateDirectories: false)
+    let sentinel = working.appendingPathComponent("unrelated")
+    try Data([42]).write(to: sentinel)
+    do {
+        try scanner.requestArchive!.pack(before: LedgerRetention.cutoff(now: now))
+        preconditionFailure("Packing must refuse a directory at the working path")
+    } catch {}
+    check((try! Data(contentsOf: sentinel)) == Data([42]) && (try! scanner.requestArchive!.contentDigest()) == delayedDigest,
+          "A working directory collision preserves its contents and the archive")
+    try files.removeItem(at: working)
+    try Data("incomplete".utf8).write(to: working)
     // A pass waits for a quarter of the unpacked rows, so run this one directly.
     try scanner.requestArchive!.pack(before: LedgerRetention.cutoff(now: now))
     check(try! scanner.requestArchive!.packable(before: LedgerRetention.cutoff(now: now)).older == 0, "A later pass packs delayed records")
