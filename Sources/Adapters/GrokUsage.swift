@@ -248,6 +248,7 @@ extension UsageScanner {
         for (index, url) in files.enumerated() {
             defer { progress?(index + 1, files.count) }
             do {
+                if index.isMultiple(of: 128) { try checkScanBudget() }
                 let values = try url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
                 guard historical || (values.contentModificationDate ?? .distantPast) >= startDay else { continue }
                 let key = "grok:" + url.path.replacingOccurrences(of: grokHome.path + "/", with: "")
@@ -263,7 +264,11 @@ extension UsageScanner {
                     ledger.historyCursors?[key] = cursor
                     if rebuilding { ledger.cursors[key] = cursor }
                 } else { ledger.cursors[key] = cursor }
-            } catch { errors.append("A Grok session could not be read: \(error.localizedDescription)") }
+                try checkpointScanIfNeeded()
+            } catch {
+                if loadError != nil { return count }
+                errors.append("A Grok session could not be read: \(error.localizedDescription)")
+            }
         }
         return count
     }

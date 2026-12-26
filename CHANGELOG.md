@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Checkpoint large usage imports in batches. After interruption, Token Bar can resume at a validated record boundary. Disk and memory checks can pause a scan before the next batch.
+
 - Enable ledger retention by default. Set `ledgerRetention.apply` to false before upgrading to opt out. Older builds cannot open packed stores. It packs saved requests older than 35 days without changing totals, history, charts or exports, removes a cost-recovery rollback copy once that recovery is verified, and keeps at most two others. `--ledger-retention-report` lists what a pass would do.
 - Release each log record, saved row and Grok or OpenCode batch as soon as it is read. A first import or ledger load no longer holds every parsed record in memory until the whole scan ends.
 - Commit changed usage rows, source positions and event identities together in SQLite. Ordinary usage commits are spaced 10 minutes apart and quit still flushes pending work. The report index saves at most every 5 minutes, and file-change scans coalesce for 2 seconds.

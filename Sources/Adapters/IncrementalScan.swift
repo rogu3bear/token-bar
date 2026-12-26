@@ -156,13 +156,19 @@ extension UsageScanner {
         var line: UnsafeMutablePointer<CChar>?
         var capacity = 0
         defer { free(line) }
+        var checkedAt = offset
         while UInt64(ftello(file)) < stamp.size {
             let length = getline(&line, &capacity, file)
             guard length >= 0, let line else { break }
             lastWork.claudeBytes += length
             guard line[length - 1] == 10 else { break }
             autoreleasepool { consume(Data(bytes: line, count: length - 1)) }
+            if let loadError { throw RequestArchive.failure(loadError) }
             offset = UInt64(ftello(file))
+            if offset - checkedAt >= 4 * 1024 * 1024 {
+                try checkScanBudget()
+                checkedAt = offset
+            }
         }
         if ferror(file) != 0 { throw POSIXError(.EIO) }
         return ClaudeCursor(offset: offset, stamp: stamp, boundary: try Self.boundary(handle, offset: offset))
@@ -261,13 +267,23 @@ extension UsageScanner {
         lastWork.codexValidationBytes += length
         return EventIdentity.hash(bytes)
     }
-    func readLog(_ url: URL, session: String, cursor: inout Cursor,
+    func readLog(_ url: URL, session: String, key: String, cursor: Cursor,
                  account: Account?, poll: Date, historical: Bool, startDay: Date) throws {
         guard let file = fopen(url.path, "r") else { throw POSIXError(.EACCES) }
         defer { fclose(file) }
         let descriptor = fileno(file)
         let initial = try CodexContinuity(descriptor)
-        guard historical || Date(timeIntervalSince1970: Double(initial.modified)) >= startDay else { return }
+        func install(_ value: Cursor) {
+            let saved = historical ? ledger.historyCursors?[key] : ledger.cursors[key]
+            guard value != (saved ?? Cursor()) else { return }
+            markMetadataDirty()
+            if historical {
+                if ledger.historyCursors == nil { ledger.historyCursors = [:] }
+                ledger.historyCursors?[key] = value
+                if rebuilding { ledger.cursors[key] = value }
+            } else { ledger.cursors[key] = value }
+        }
+        guard historical || Date(timeIntervalSince1970: Double(initial.modified)) >= startDay else { install(cursor); return }
         try codexReadWillRun?(.opened, url)
         var next = cursor
         var continuous = false
@@ -295,74 +311,108 @@ extension UsageScanner {
         var line: UnsafeMutablePointer<CChar>?
         var capacity = 0
         defer { free(line) }
-        // Defer admission until this file's read is validated. Retain only
-        // counter/context records for the affected tail; prompt bytes are skipped.
-        var records: [Data] = []
-        while UInt64(ftello(file)) < initial.size {
-            try codexReadWillRun?(.line, url)
-            let length = getline(&line, &capacity, file)
-            guard length >= 0, let line else { break }
-            lastWork.codexBytes += length
-            guard line[length - 1] == 10, UInt64(ftello(file)) <= initial.size else { break }
-            let prefix = Data(bytes: line, count: min(length, 1024))
-            if ["token_count", "turn_context", "session_meta"].contains(where: { prefix.range(of: Data($0.utf8)) != nil }) {
-                records.append(Data(bytes: line, count: length - 1))
+        // Only a rewind with an old recovery anchor needs to know the final
+        // session before admitting copied parent records. Look ahead without
+        // retaining the tail, then validate the same source for every window.
+        var accountContinuous = continuous && cursor.discontinuousTail != true ||
+            (cursor.offset == 0 && cursor.previous == nil)
+        var uncheckedBytes = 0
+        func accountForRead(_ length: Int) throws {
+            uncheckedBytes += length
+            if uncheckedBytes >= 4 * 1024 * 1024 {
+                try checkScanBudget()
+                uncheckedBytes = 0
             }
-            next.offset = UInt64(ftello(file))
         }
-        guard ferror(file) == 0 else { throw POSIXError(.EIO) }
-        var final = initial
-        final.prefix = try codexDigest(descriptor, start: 0, length: Int(min(next.offset, 256)))
-        final.boundary = try codexDigest(descriptor, start: next.offset - min(next.offset, 128), length: Int(min(next.offset, 128)))
-        try codexReadWillRun?(.validated, url)
-        guard try CodexContinuity(descriptor) == initial else {
-            throw RequestArchive.failure("Session changed during reading; retrying without advancing its cursor")
-        }
-        // Path replacement must not combine the old opened file with a new
-        // pathname's metadata or publish a cursor for the replacement bytes.
-        let current = open(url.path, O_RDONLY | O_NONBLOCK)
-        guard current >= 0 else { throw POSIXError(.ENOENT) }
-        defer { close(current) }
-        guard try CodexContinuity(current) == initial else {
-            throw RequestArchive.failure("Session was replaced during reading; retrying without advancing its cursor")
-        }
-        var accountContinuous = continuous || (cursor.offset == 0 && cursor.previous == nil)
-        // A rewind of a fork can contain parent metadata before the child.
-        // Retain the child's recovery anchor across that prefix only when the
-        // validated batch ends in that same session. Counters must still prove
-        // the exact boundary; matching metadata alone never clears a gap.
-        let replaySession: String? = !continuous ? records.reversed().lazy.compactMap { record -> String? in
-            autoreleasepool {
-                guard record.range(of: Data("session_meta".utf8)) != nil,
-                      let root = try? JSONSerialization.jsonObject(with: record) as? [String: Any],
-                      root["type"] as? String == "session_meta",
-                      let payload = root["payload"] as? [String: Any] else { return nil }
-                return payload["id"] as? String
+        var replaySession: String?
+        if (!continuous || cursor.discontinuousTail == true), next.reconciliation != nil {
+            while UInt64(ftello(file)) < initial.size {
+                let length = getline(&line, &capacity, file)
+                guard length >= 0, let line, line[length - 1] == 10,
+                      UInt64(ftello(file)) <= initial.size else { break }
+                try accountForRead(length)
+                lastWork.codexValidationBytes += length
+                autoreleasepool {
+                    let prefix = Data(bytes: line, count: min(length, 1024))
+                    guard prefix.range(of: Data("session_meta".utf8)) != nil,
+                          let root = try? JSONSerialization.jsonObject(with: Data(bytes: line, count: length - 1)) as? [String: Any],
+                          root["type"] as? String == "session_meta",
+                          let payload = root["payload"] as? [String: Any], let id = payload["id"] as? String else { return }
+                    replaySession = id
+                }
             }
-        }.first : nil
-        for record in records {
-            let previousSession = next.sourceSession
-            // The scan queue drains its pool only when the whole scan returns.
-            // Release each record's Foundation objects before reading the next.
-            autoreleasepool {
-                consume(record, session: session, cursor: &next, account: account, poll: poll,
-                        historical: historical, continuous: accountContinuous, replaySession: replaySession)
-            }
-            if previousSession != nil && previousSession != next.sourceSession { accountContinuous = false }
-            if let loadError { throw RequestArchive.failure(loadError) }
+            guard ferror(file) == 0, fseeko(file, off_t(next.offset), SEEK_SET) == 0 else { throw POSIXError(.EIO) }
         }
-        if next.reconciliation != nil {
-            if (!records.isEmpty || !continuous), var observation = next.lastObservation, observation.date <= poll {
-                // Keep the initial verified time fence while this file remains
-                // continuous. Held delayed records update counters, not the fence.
-                // A discontinuity clears resume above and establishes a new fence.
-                observation.verifiedAt = next.reconciliation?.resume?.verifiedAt ?? Date()
-                next.reconciliation?.resume = observation
+        func validate() throws -> CodexContinuity {
+            var final = initial
+            final.prefix = try codexDigest(descriptor, start: 0, length: Int(min(next.offset, 256)))
+            final.boundary = try codexDigest(descriptor, start: next.offset - min(next.offset, 128), length: Int(min(next.offset, 128)))
+            try codexReadWillRun?(.validated, url)
+            guard try CodexContinuity(descriptor) == initial else {
+                throw RequestArchive.failure("Session changed during reading; retrying without advancing its cursor")
             }
-            next.continuityGap = "Source continuity is incomplete; retained prior totals and admitted only independently supported requests."
+            // Path replacement must not combine the old opened file with a new
+            // pathname's metadata or publish a cursor for the replacement bytes.
+            let current = open(url.path, O_RDONLY | O_NONBLOCK)
+            guard current >= 0 else { throw POSIXError(.ENOENT) }
+            defer { close(current) }
+            guard try CodexContinuity(current) == initial else {
+                throw RequestArchive.failure("Session was replaced during reading; retrying without advancing its cursor")
+            }
+            return final
         }
-        if next.offset == 0 && cursor.offset == 0 && records.isEmpty { return }
-        next.continuity = final
-        cursor = next
+        var observedRecords = false
+        var more = true
+        while more {
+            var records: [Data] = []
+            var bytes = 0
+            // Checkpoint after a complete window. At most 4,095 extra IDs
+            // can accumulate, even if a file starts just below the threshold.
+            let limit = min(4096, scanBatchLimit)
+            while UInt64(ftello(file)) < initial.size && records.count < limit && bytes < 4 * 1024 * 1024 {
+                try codexReadWillRun?(.line, url)
+                let length = getline(&line, &capacity, file)
+                guard length >= 0, let line else { more = false; break }
+                try accountForRead(length)
+                lastWork.codexBytes += length
+                guard line[length - 1] == 10, UInt64(ftello(file)) <= initial.size else { more = false; break }
+                autoreleasepool {
+                    let prefix = Data(bytes: line, count: min(length, 1024))
+                    if ["token_count", "turn_context", "session_meta"].contains(where: { prefix.range(of: Data($0.utf8)) != nil }) {
+                        records.append(Data(bytes: line, count: length - 1))
+                        bytes += length
+                    }
+                }
+                next.offset = UInt64(ftello(file))
+            }
+            guard ferror(file) == 0 else { throw POSIXError(.EIO) }
+            more = more && next.offset < initial.size
+            let final = try validate()
+            observedRecords = observedRecords || !records.isEmpty
+            for record in records {
+                let previousSession = next.sourceSession
+                // The scan queue drains its pool only when the whole scan returns.
+                // Release each record's Foundation objects before reading the next.
+                autoreleasepool {
+                    consume(record, session: session, cursor: &next, account: account, poll: poll,
+                            historical: historical, continuous: accountContinuous, replaySession: replaySession)
+                }
+                if previousSession != nil && previousSession != next.sourceSession { accountContinuous = false }
+                if let loadError { throw RequestArchive.failure(loadError) }
+            }
+            // An intermediate checkpoint cannot establish a new resume fence.
+            if !more, next.reconciliation != nil {
+                if (observedRecords || !continuous), var observation = next.lastObservation, observation.date <= poll {
+                    observation.verifiedAt = next.reconciliation?.resume?.verifiedAt ?? Date()
+                    next.reconciliation?.resume = observation
+                }
+                next.continuityGap = "Source continuity is incomplete; retained prior totals and admitted only independently supported requests."
+            }
+            if next.offset == 0 && cursor.offset == 0 && records.isEmpty { install(cursor); return }
+            next.continuity = final
+            next.discontinuousTail = more && !accountContinuous ? true : nil
+            install(next)
+            try checkpointScanIfNeeded()
+        }
     }
 }

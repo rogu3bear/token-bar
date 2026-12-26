@@ -142,6 +142,8 @@ struct Cursor: Codable, Equatable {
     var lastObservation: CodexCounterBoundary?
     var reconciliation: CodexReconciliation?
     var continuityGap: String?
+    /// A checkpoint in a discontinuous tail does not establish account continuity.
+    var discontinuousTail: Bool?
     var aliasWitness: String?
     var usageEpoch: String?
 }
@@ -237,6 +239,10 @@ final class UsageScanner {
     var savedGeneration: UInt64 = 0
     var persistenceCount = 0
     var archiveAckPending = false
+    var scanBatchLimit = 8192
+    var scanBudget: ScanBudget?
+    private var scanArchiveRows: Int?
+    private var scanning = false
     /// Off by default: retention only reports until its owner turns it on.
     var appliesRetention = false
     var lastRetention: Date?
@@ -263,13 +269,18 @@ final class UsageScanner {
     let iso = ISO8601DateFormatter()
     let plainISO = ISO8601DateFormatter()
     init(home: URL, stateURL: URL, retainRequests: Bool = true, grokHome: URL? = nil,
-         claudeHome: URL? = nil, openCodeHome: URL? = nil) {
+         claudeHome: URL? = nil, openCodeHome: URL? = nil, scanBudget: ScanBudget? = nil) {
+        self.scanBudget = scanBudget
         self.home = home; self.stateURL = stateURL; self.grokHome = grokHome
         self.claudeHome = claudeHome; self.openCodeHome = openCodeHome
         ledger = Ledger()
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        do { try checkScanBudget() }
+        catch { return }
         do {
             (ledgerStore, ledger) = try LedgerStore.open(for: stateURL)
             if retainRequests {
+                try checkScanBudget()
                 requestArchive = try RequestArchive(url: requestArchiveURL)
                 archiveAckPending = true
                 try finishArchiveAcknowledgement()
@@ -287,7 +298,6 @@ final class UsageScanner {
             }
             loadError = "Saved usage history could not be opened; it has been preserved. " + error.localizedDescription
         }
-        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
     }
     func recoverMissingPricingDays() {
         for index in ledger.entries.indices {
@@ -510,7 +520,17 @@ final class UsageScanner {
             report.recordRepair(violations)
             ledger.integrity = report
         }
-        do { try requestArchive?.record(entry) }
+        guard loadError == nil else { return }
+        do {
+            // Other readers may be inside an indivisible source. Bound their
+            // pending transaction without saving an unfinished source cursor.
+            if let rows = scanArchiveRows, rows >= scanBatchLimit {
+                try requestArchive?.commit()
+                try beginScanBatch()
+            }
+            try requestArchive?.record(entry)
+            scanArchiveRows? += 1
+        }
         catch { loadError = error.localizedDescription; return }
         ledger.eventIDs!.insert(fingerprint)
         if let admission { recordCoverage(admission) }
@@ -523,6 +543,34 @@ final class UsageScanner {
             onSnapshot?(currentSnapshot(now: now))
         }
     }
+    func checkScanBudget() throws {
+        if let loadError { throw RequestArchive.failure(loadError) }
+        do { try scanBudget?.check() }
+        catch { loadError = error.localizedDescription; throw error }
+    }
+
+    private func beginScanBatch() throws {
+        try checkScanBudget()
+        try requestArchive?.begin()
+        scanArchiveRows = requestArchive == nil ? nil : 0
+    }
+
+    /// Only call with a fully installed source cursor. Pending archive rows
+    /// must be durable before the ledger can make their IDs visible.
+    func checkpointScanIfNeeded() throws {
+        if let loadError { throw RequestArchive.failure(loadError) }
+        guard scanning, (ledger.eventIDs?.count ?? 0) >= scanBatchLimit else { return }
+        do {
+            try scanBudget?.check()
+            try requestArchive?.commit()
+            try saveIfNeeded(force: true)
+            try beginScanBatch()
+        } catch {
+            loadError = "Usage scan checkpoint failed: \(error.localizedDescription)"
+            throw error
+        }
+    }
+
     func scan(historical: Bool = false, changedPaths: Set<URL>? = nil, otherTools: (() -> Void)? = nil, toolProgress: ((String, Int, Int) -> Void)? = nil, progress: ((Int, Int) -> Void)? = nil) -> Snapshot {
         lastWork = ScanWork()
         let initialCount = ledger.entries.count
@@ -537,9 +585,15 @@ final class UsageScanner {
         if let account { recordAccount(account) }
         let startDay = Calendar.current.startOfDay(for: ledger.started)
         var errors: [String] = [], count = 0
-        do { try requestArchive?.begin() }
-        catch { return Snapshot(contentID: ledger.reportRevision, entries: ledger.entries, error: error.localizedDescription) }
-        defer { requestArchive?.rollback() }
+        do { try beginScanBatch() }
+        catch {
+            var result = currentSnapshot(now: now)
+            result.error = error.localizedDescription
+            return result
+        }
+        scanning = true
+        defer { scanning = false; scanArchiveRows = nil; requestArchive?.rollback() }
+        let initialWrites = persistenceCount
         var paths: [URL] = []
         if let changedPaths, !changedPaths.contains(home) {
             paths = changedPaths.filter { url in
@@ -563,25 +617,23 @@ final class UsageScanner {
         progress?(0, paths.count)
         for (index, url) in paths.enumerated() {
             defer { if (index + 1) % 25 == 0 { progress?(index + 1, paths.count) } }
+            if index.isMultiple(of: 128) {
+                do { try checkScanBudget() }
+                catch { return currentSnapshot(now: now) }
+            }
             let key = codexCursorKey(url, historical: historical)
             let errorScope = "Codex · " + (historical ? "history · " : "live · ") + key
             do {
                 var cursor = historical ? (ledger.historyCursors?[key] ?? Cursor()) : (ledger.cursors[key] ?? Cursor())
-                let previousCursor = cursor
                 try reconcileCodexAliases(url, key: key, historical: historical, cursor: &cursor)
                 count += 1
                 lastWork.codexFiles += 1
-                try readLog(url, session: String(url.lastPathComponent.suffix(42).prefix(36)), cursor: &cursor,
+                try readLog(url, session: String(url.lastPathComponent.suffix(42).prefix(36)), key: key, cursor: cursor,
                     account: account, poll: now, historical: historical, startDay: startDay)
-                retainErrors(cursor.continuityGap.map { [errorScope + ": " + $0] } ?? [], for: errorScope)
-                guard cursor != previousCursor else { continue }
-                markMetadataDirty()
-                if historical {
-                    if ledger.historyCursors == nil { ledger.historyCursors = [:] }
-                    ledger.historyCursors?[key] = cursor
-                    if rebuilding { ledger.cursors[key] = cursor }
-                } else { ledger.cursors[key] = cursor }
+                let installed = historical ? ledger.historyCursors?[key] : ledger.cursors[key]
+                retainErrors(installed?.continuityGap.map { [errorScope + ": " + $0] } ?? [], for: errorScope)
             } catch {
+                if loadError != nil { return currentSnapshot(now: now) }
                 let cursor = historical ? ledger.historyCursors?[key] : ledger.cursors[key]
                 retainErrors([errorScope + ": Session could not be read: \(error.localizedDescription)"] + (cursor?.continuityGap.map { [errorScope + ": " + $0] } ?? []), for: errorScope)
             }
@@ -594,12 +646,16 @@ final class UsageScanner {
             toolProgress?(Harness.grok, 0, 0)
             count += scanGrok(historical: historical, poll: now, paths: changedPaths?.contains(grokHome!) == true ? nil : changedPaths, errors: &errors, progress: { toolProgress?(Harness.grok, $0, $1) })
             retainErrors(errors, for: Harness.grok, paths: changedPaths?.contains(grokHome!) == true ? nil : changedPaths?.filter { Self.contains([$0], root: grokHome) })
+            do { try checkpointScanIfNeeded() }
+            catch { return currentSnapshot(now: now) }
             errors = []
         }
         if Self.contains(changedPaths, root: claudeHome) {
             toolProgress?("Claude", 0, 0)
             count += scanClaudeCode(historical: historical, paths: changedPaths?.contains(claudeHome!) == true ? nil : changedPaths, errors: &errors, progress: { toolProgress?("Claude", $0, $1) })
             retainErrors(errors, for: "Claude", paths: changedPaths?.contains(claudeHome!) == true ? nil : changedPaths?.filter { Self.contains([$0], root: claudeHome) })
+            do { try checkpointScanIfNeeded() }
+            catch { return currentSnapshot(now: now) }
             errors = []
         }
         if Self.contains(changedPaths, root: openCodeHome) {
@@ -616,7 +672,7 @@ final class UsageScanner {
             ledger.historyError = errors.isEmpty ? nil : Set(errors).sorted().joined(separator: " ")
         }
         if loadError != nil { return currentSnapshot(now: now) }
-        do { try requestArchive?.commit() }
+        do { try scanBudget?.check(); try requestArchive?.commit() }
         catch { loadError = error.localizedDescription; return currentSnapshot(now: now) }
         if observesAccount {
             if ledger.lastAccount != account { markMetadataDirty() }
@@ -629,7 +685,7 @@ final class UsageScanner {
             if previousSuccessfulRead == nil { markMetadataDirty() }
         }
         do {
-            try saveIfNeeded(now: now, force: historical)
+            try saveIfNeeded(now: now, force: historical || persistenceCount != initialWrites || (ledger.eventIDs?.count ?? 0) >= scanBatchLimit)
         } catch {
             ledger.lastSuccessfulRead = previousSuccessfulRead
             let message = "Usage history could not be saved: \(error.localizedDescription)"
