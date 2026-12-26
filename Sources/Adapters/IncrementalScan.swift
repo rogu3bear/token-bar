@@ -128,7 +128,7 @@ extension UsageScanner {
         guard archiveAckPending else { return }
         try checkpointWillRun?(.acknowledge)
         guard let ledgerStore else { throw RequestArchive.failure("The usage database is unavailable") }
-        try requestArchive?.acknowledge(using: ledgerStore)
+        try requestArchive?.acknowledge(using: ledgerStore, budget: scanBudget)
         archiveAckPending = false
     }
 

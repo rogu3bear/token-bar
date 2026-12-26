@@ -103,13 +103,17 @@ final class RequestArchive {
             for id in ids where try isAdmitted(id) { try admit(id) }
         }
     }
-    func acknowledge(using store: LedgerStore) throws {
-        try acknowledgePages { ids, admit in
+    func acknowledge(using store: LedgerStore, budget: ScanBudget? = nil) throws {
+        try acknowledgePages(budget: budget) { ids, admit in
             // End the ledger read before mutating the archive.
             for id in try store.committedIDs(ids) { try admit(id) }
         }
     }
-    private func acknowledgePages(_ visit: ([String], (String) throws -> Void) throws -> Void) throws {
+    private func acknowledgePages(budget: ScanBudget? = nil,
+                                  _ visit: ([String], (String) throws -> Void) throws -> Void) throws {
+        // Startup may have just recovered an older rollback journal. Recheck
+        // before taking the writer and keep all pages in one transaction.
+        try budget?.check()
         // Bounded pages avoid retaining an entire multi-million-record archive in memory.
         let read = try prepare("SELECT id FROM requests WHERE admitted=0 AND id>? ORDER BY id LIMIT 1000")
         let update = try prepare("UPDATE requests SET admitted=1 WHERE id=?")
@@ -125,12 +129,14 @@ final class RequestArchive {
             }
             guard status == SQLITE_DONE else { throw Self.failure("Pending request details could not be read") }
             guard let next = ids.last else { break }; last = next
+            try budget?.check()
             try visit(ids) { id in
                 sqlite3_reset(update); bind(id, to: update, at: 1)
                 guard sqlite3_step(update) == SQLITE_DONE else { throw Self.failure("Request details could not be acknowledged") }
                 if let count = cachedCount { cachedCount = count + Int(sqlite3_changes(db)) }
             }
         }
+        try budget?.check()
         try commit(); completed = true
     }
     func forEach(start: Date = .distantPast, end: Date = .distantFuture, group: String? = nil, _ visit: (Entry) throws -> Void) throws {

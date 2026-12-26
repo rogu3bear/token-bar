@@ -426,6 +426,19 @@ do {
         check(rolledBack == 0 && owner.archiveAckPending && owner.persistenceCount == 1,
               "A later failure rolls back earlier pages without losing the committed ledger")
         archiveSQL("DROP TRIGGER fail_late")
+        // Observe the writer's own uncommitted first page. A capacity hold
+        // must undo it without rewriting the already durable ledger.
+        var heldAfter = 0
+        owner.scanBudget = ScanBudget(available: {
+            heldAfter = try archive.count
+            return heldAfter == 0 ? UInt64.max : ScanBudget.reserve
+        }, footprint: { 0 }, memoryLimit: 100)
+        do { try owner.finishArchiveAcknowledgement(); preconditionFailure("Expected low disk on page two") }
+        catch { check(error.localizedDescription.contains("5 GB"), "Report the disk hold") }
+        let afterHold = try archive.count
+        check(heldAfter == 1000 && afterHold == 0 && owner.archiveAckPending && owner.persistenceCount == 1,
+              "Disk pressure rolls back every page and leaves the durable IDs ready for retry")
+        owner.scanBudget = nil
         try archive.begin()
         let pending = Set((0..<1100).map { checkpointAdmit(owner, "pending-\($0)") })
         try archive.commit()
@@ -549,10 +562,13 @@ for resource in ["memory", "disk"] {
             footprint: { pressure && resource == "memory" ? 100 : 0 }, memoryLimit: 100)
         let held = owner.scan(historical: true)
         let visible = try owner.requestArchive!.count
-        check(held.error != nil && owner.persistenceCount == 1 && visible == 4, "Stop at the resource boundary after a durable prefix")
+        check(held.error != nil && owner.persistenceCount == 1 && visible == 0 && owner.archiveAckPending,
+              "Resource pressure before acknowledgement leaves the durable prefix pending")
     }
     let reopened = UsageScanner(home: home, stateURL: state)
     reopened.readAccount = false
+    let recovered = try reopened.requestArchive!.count
+    check(recovered == 4, "Startup acknowledges exactly the durable prefix before resuming")
     let result = reopened.scan(historical: true)
     let visible = try reopened.requestArchive!.count
     check(result.error == nil && visible == 9 && result.entries.reduce(0) { $0 + $1.tokens.total } == 990,
