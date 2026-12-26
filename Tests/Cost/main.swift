@@ -314,6 +314,28 @@ let archiveOnlyRecoveredRevision = archiveOnly.ledger.reportRevision
 _ = try archiveOnly.recoverCostDetails()
 check(archiveOnly.ledger.reportRevision == archiveOnlyRecoveredRevision,
       "Repeating archive-only backfill becomes a no-op once its details are retained")
+// Repeated changed recoveries keep no verified rollback copy once retention applies.
+do {
+    let state = home.appendingPathComponent("retention/state.json")
+    try FileManager.default.createDirectory(at: state.deletingLastPathComponent(), withIntermediateDirectories: true)
+    let scanner = UsageScanner(home: home, stateURL: state)
+    _ = scanner.scan(historical: true); _ = scanner.scan()
+    let usage = LedgerRetention.usage(scanner.ledger.entries)
+    func recover() throws -> Int {
+        // The legacy qualification makes each recovery a real change.
+        scanner.ledger.costMetadataVersion = 1; scanner.markDirty()
+        _ = try scanner.recoverCostDetails()
+        check(LedgerRetention.usage(scanner.ledger.entries) == usage, "Recovery keeps every day, task and model total")
+        return LedgerRetention.rollbacks(beside: state).count
+    }
+    let kept = try (0..<4).map { _ in try recover() }
+    check(kept == [1, 2, 3, 4], "Without retention each changed recovery leaves a rollback copy")
+    scanner.appliesRetention = true
+    let bounded = try (0..<4).map { _ in try recover() }
+    check(bounded == [2, 2, 2, 2], "A verified recovery removes its own copy and older copies stay capped")
+    let changed = scanner.ledger.entries.dropLast()
+    check(!scanner.recoveryIsVerified(original: Array(changed)), "A recovery whose totals differ is not verified")
+}
 print("PASS: 20 native scanner refreshes and five rebuilds preserve usage and rollback artifacts; one real append adds exactly one row")
 print("PASS: end-to-end raw-log backfill, exact totals, missing-source retention, restart, cache-write bins, idempotence and rollback")
 
